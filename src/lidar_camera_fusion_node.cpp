@@ -1,168 +1,236 @@
 #include "lidar_camera_fusion_node.hpp"
 #include <rclcpp_components/register_node_macro.hpp>
+#include <pcl/common/centroid.h>
+#include <pcl_conversions/pcl_conversions.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <pcl/segmentation/extract_clusters.h>
+#include <tf2_eigen/tf2_eigen.hpp>
 
 namespace fs_fusion {
 
 LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
     : Node("lidar_camera_fusion_node", options) {
     
-    RCLCPP_INFO(this->get_logger(), "Initializing Lidar-Camera Fusion Node (Thesis Prototype)");
+    RCLCPP_INFO(this->get_logger(), "--------------------------------------------------");
+    RCLCPP_INFO(this->get_logger(), " FS LIDAR-CAMERA FUSION NODE (PhD VERSION)");
+    RCLCPP_INFO(this->get_logger(), " - Sync Policy: 3-Way ApproximateTime (Lidar/Mask/BB)");
+    RCLCPP_INFO(this->get_logger(), " - Logic: Multi-Modal Probabilistic Voting");
+    RCLCPP_INFO(this->get_logger(), "--------------------------------------------------");
 
-    // 1. Declare Parameters for Extrinsic Calibration
-    this->declare_parameter<std::vector<double>>("extrinsic_translation", {0.0, 0.0, 0.0});
-    this->declare_parameter<std::vector<double>>("extrinsic_rotation_rpy", {0.0, 0.0, 0.0});
+    // Declare Parameters
+    this->declare_parameter<std::vector<double>>("extrinsic_rotation", {0.999743, 0.0226629, 7.2829e-10, 8.06016e-10, -3.42052e-09, -1, -0.0226629, 0.999743, -3.43791e-09});
+    this->declare_parameter<std::vector<double>>("extrinsic_translation", {0.0498833, -0.10403, -0.0324321});
+    this->declare_parameter<double>("projection_offset_x", 0.0);
+    this->declare_parameter<double>("projection_offset_y", 0.0);
 
-    // 2. Setup QoS (SensorData for high bandwidth)
+    loadCalibration();
+
     auto qos = rclcpp::SensorDataQoS();
 
-    // 3. Initialize Message Filters Subscribers
+    // Initialize Message Filters Subscribers
     lidar_sub_.subscribe(this, "/perception/cone_points", qos.get_rmw_qos_profile());
     camera_sub_.subscribe(this, "/perception/camera_mask_canvas", qos.get_rmw_qos_profile());
+    detection_sub_.subscribe(this, "/perception/detections", qos.get_rmw_qos_profile());
 
-    // 4. Initialize Synchronizer (ApproximateTime)
+    // Initialize Synchronizer (3-way)
     sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
-        SyncPolicy(10), lidar_sub_, camera_sub_);
-    sync_->registerCallback(std::bind(&LidarCameraFusionNode::fusionCallback, this, std::placeholders::_1, std::placeholders::_2));
+        SyncPolicy(30), lidar_sub_, camera_sub_, detection_sub_);
+    sync_->registerCallback(std::bind(&LidarCameraFusionNode::fusionCallback, this, 
+        std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
 
-    // 5. Regular Subscriber for Camera Info (cached once)
+    // Regular Subscriber for Camera Info
     info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
         "/zed/zed_node/rgb/color/rect/camera_info", qos,
         std::bind(&LidarCameraFusionNode::cameraInfoCallback, this, std::placeholders::_1));
 
-    // 6. Publishers
+    // Publishers
     fused_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/fusion/colored_cones", qos);
+    marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/fusion/markers", qos);
     debug_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/fusion/debug_projection", qos);
+}
 
-    loadStaticTransforms();
+void LidarCameraFusionNode::loadCalibration() {
+    auto rot = this->get_parameter("extrinsic_rotation").as_double_array();
+    auto trans = this->get_parameter("extrinsic_translation").as_double_array();
+    projection_offset_x_ = this->get_parameter("projection_offset_x").as_double();
+    projection_offset_y_ = this->get_parameter("projection_offset_y").as_double();
+
+    T_lidar_to_camera_ = Eigen::Matrix4f::Identity();
+    if (rot.size() == 9) {
+        for (int i = 0; i < 9; ++i) T_lidar_to_camera_(i / 3, i % 3) = static_cast<float>(rot[i]);
+    }
+    if (trans.size() == 3) {
+        for (int i = 0; i < 3; ++i) T_lidar_to_camera_(i, 3) = static_cast<float>(trans[i]);
+    }
 }
 
 void LidarCameraFusionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
     if (camera_info_received_) return;
-
-    for (int i = 0; i < 12; ++i) {
-        P_rect_(i / 4, i % 4) = msg->p[i];
-    }
-
+    for (int i = 0; i < 12; ++i) P_rect_(i / 4, i % 4) = msg->p[i];
     camera_info_received_ = true;
-    RCLCPP_INFO(this->get_logger(), "Camera Intrinsics cached. P matrix initialized.");
-}
-
-void LidarCameraFusionNode::loadStaticTransforms() {
-    auto trans = this->get_parameter("extrinsic_translation").as_double_array();
-    auto rot = this->get_parameter("extrinsic_rotation_rpy").as_double_array();
-
-    Eigen::Translation3f translation(trans[0], trans[1], trans[2]);
-    Eigen::AngleAxisf roll(rot[0], Eigen::Vector3f::UnitX());
-    Eigen::AngleAxisf pitch(rot[1], Eigen::Vector3f::UnitY());
-    Eigen::AngleAxisf yaw(rot[2], Eigen::Vector3f::UnitZ());
-
-    Eigen::Quaternionf q = yaw * pitch * roll;
-    T_lidar_to_camera_ = (translation * q).matrix();
-
-    RCLCPP_INFO(this->get_logger(), "Extrinsic Calibration Loaded from Parameters.");
 }
 
 void LidarCameraFusionNode::fusionCallback(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg) {
+    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
+    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg) {
     
     if (!camera_info_received_) return;
 
-    // Convert ROS PointCloud2 to Eigen Matrix (Pre-allocated memory pool)
-    const size_t num_points = lidar_msg->width * lidar_msg->height;
-    if (num_points == 0) return;
+    pcl::PointCloud<pcl::PointXYZI>::Ptr pcl_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    pcl::fromROSMsg(*lidar_msg, *pcl_cloud);
+    if (pcl_cloud->empty()) return;
 
-    // We use a static local matrix to reuse memory (Real-time safety)
-    static Eigen::MatrixXf pts_lidar;
-    if (static_cast<size_t>(pts_lidar.rows()) < num_points) {
-        pts_lidar.resize(num_points, 4);
-    }
-    
-    // Efficiently fill the matrix
-    for (size_t i = 0; i < num_points; ++i) {
-        const float* p = reinterpret_cast<const float*>(&lidar_msg->data[i * lidar_msg->step]);
-        pts_lidar(i, 0) = p[0];
-        pts_lidar(i, 1) = p[1];
-        pts_lidar(i, 2) = p[2];
-        pts_lidar(i, 3) = 1.0f;
-    }
+    std::vector<pcl::PointIndices> cluster_indices;
+    pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
+    ec.setClusterTolerance(0.5); 
+    ec.setMinClusterSize(3);
+    ec.setInputCloud(pcl_cloud);
+    ec.extract(cluster_indices);
 
-    // PHASE 1: Transform to Camera Frame (Vectorized)
-    static Eigen::MatrixXf pts_camera;
-    if (static_cast<size_t>(pts_camera.rows()) < num_points) {
-        pts_camera.resize(num_points, 4);
-    }
-    pts_camera = (T_lidar_to_camera_ * pts_lidar.topRows(num_points).transpose()).transpose();
-
-    // PHASE 2: Project to Image Plane
-    // Project only points in front of the camera
-    static std::vector<int> valid_indices;
-    valid_indices.clear();
-    valid_indices.reserve(num_points);
-    
-    for (size_t i = 0; i < num_points; ++i) {
-        if (pts_camera(i, 2) > 0.1f) {
-            valid_indices.push_back(i);
-        }
-    }
-
-    if (valid_indices.empty()) return;
-
-    // Project valid points (Vectorized)
-    static Eigen::MatrixXf valid_pts_camera;
-    if (static_cast<size_t>(valid_pts_camera.rows()) < valid_indices.size()) {
-        valid_pts_camera.resize(valid_indices.size(), 4);
-    }
-    for (size_t i = 0; i < valid_indices.size(); ++i) {
-        valid_pts_camera.row(i) = pts_camera.row(valid_indices[i]);
-    }
-
-    Eigen::MatrixXf pts_2d_homo = (P_rect_ * valid_pts_camera.topRows(valid_indices.size()).transpose()).transpose();
-    
-    // Normalize (Divide by Z)
-    Eigen::VectorXf u = pts_2d_homo.col(0).cwiseQuotient(pts_2d_homo.col(2));
-    Eigen::VectorXf v = pts_2d_homo.col(1).cwiseQuotient(pts_2d_homo.col(2));
-
-    // PHASE 3: Mask Sampling & Color Assignment
-    // Zero-Copy Publish: Using unique_ptr
-    auto fused_cloud = std::make_unique<sensor_msgs::msg::PointCloud2>(*lidar_msg);
-    
-    cv::Mat debug_mask;
+    std::vector<ConeDetection> final_detections;
     bool publish_debug = (debug_pub_->get_subscription_count() > 0);
+    cv::Mat debug_img;
     if (publish_debug) {
-        cv::Mat raw_mask(camera_msg->height, camera_msg->width, CV_8U, const_cast<uint8_t*>(&camera_msg->data[0]));
-        cv::cvtColor(raw_mask, debug_mask, cv::COLOR_GRAY2BGR);
-        debug_mask *= 50; 
+        cv::Mat mask(camera_msg->height, camera_msg->width, CV_8U, const_cast<uint8_t*>(&camera_msg->data[0]));
+        cv::cvtColor(mask, debug_img, cv::COLOR_GRAY2BGR);
+        debug_img *= 50;
     }
 
-    for (size_t i = 0; i < valid_indices.size(); ++i) {
-        int img_u = static_cast<int>(u(i));
-        int img_v = static_cast<int>(v(i));
+    for (const auto& indices : cluster_indices) {
+        Eigen::Vector4f centroid;
+        pcl::compute3DCentroid(*pcl_cloud, indices, centroid);
 
-        if (img_u >= 0 && img_u < static_cast<int>(camera_msg->width) &&
-            img_v >= 0 && img_v < static_cast<int>(camera_msg->height)) {
-            
-            uint8_t class_id = camera_msg->data[img_v * camera_msg->width + img_u];
+        uint8_t class_id = classifyCluster(pcl_cloud, camera_msg, detection_msg, indices.indices);
 
-            if (class_id > 0) { 
-                size_t original_idx = valid_indices[i];
-                float* intensity_ptr = reinterpret_cast<float*>(&fused_cloud->data[original_idx * fused_cloud->step + 12]);
-                *intensity_ptr = static_cast<float>(class_id);
+        if (class_id > 0) {
+            ConeDetection det;
+            det.x = centroid[0]; det.y = centroid[1]; det.z = centroid[2];
+            det.class_id = class_id;
+            final_detections.push_back(det);
 
-                if (publish_debug) {
-                    cv::circle(debug_mask, cv::Point(img_u, img_v), 2, cv::Scalar(0, 255, 0), -1);
+            if (publish_debug) {
+                Eigen::Vector4f p_lidar(det.x, det.y, det.z, 1.0f);
+                Eigen::Vector4f p_cam = T_lidar_to_camera_ * p_lidar;
+                if (p_cam[2] > 0.1f) {
+                    Eigen::Vector3f p_2d = P_rect_ * p_cam;
+                    int u = static_cast<int>(p_2d[0] / p_2d[2] + projection_offset_x_);
+                    int v = static_cast<int>(p_2d[1] / p_2d[2] + projection_offset_y_);
+                    if (u >= 0 && u < debug_img.cols && v >= 0 && v < debug_img.rows) {
+                        cv::circle(debug_img, cv::Point(u, v), 5, cv::Scalar(0, 255, 0), -1);
+                    }
                 }
             }
         }
     }
 
-    fused_pub_->publish(std::move(fused_cloud));
+    pcl::PointCloud<pcl::PointXYZI> out_cloud;
+    for (const auto& det : final_detections) {
+        pcl::PointXYZI p;
+        p.x = det.x; p.y = det.y; p.z = det.z; p.intensity = static_cast<float>(det.class_id);
+        out_cloud.push_back(p);
+    }
+    auto out_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    pcl::toROSMsg(out_cloud, *out_msg);
+    out_msg->header = lidar_msg->header;
+    fused_pub_->publish(std::move(out_msg));
+    publishMarkers(final_detections, lidar_msg->header);
 
     if (publish_debug) {
-        auto debug_msg = std::make_unique<sensor_msgs::msg::Image>();
-        cv_bridge::CvImage(camera_msg->header, "bgr8", debug_mask).toImageMsg(*debug_msg);
-        debug_pub_->publish(std::move(debug_msg));
+        debug_pub_->publish(*cv_bridge::CvImage(camera_msg->header, "bgr8", debug_img).toImageMsg());
     }
+}
+
+uint8_t LidarCameraFusionNode::classifyCluster(
+    const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
+    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
+    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
+    const std::vector<int>& indices) {
+    
+    std::map<uint8_t, int> votes;
+    int valid_points = 0;
+    Eigen::Vector2f min_uv(9999, 9999), max_uv(-9999, -9999);
+
+    for (int idx : indices) {
+        const auto& p = pcl_cloud->points[idx];
+        Eigen::Vector4f p_lidar(p.x, p.y, p.z, 1.0f);
+        Eigen::Vector4f p_cam = T_lidar_to_camera_ * p_lidar;
+        if (p_cam[2] < 0.1f) continue;
+
+        Eigen::Vector3f p_2d = P_rect_ * p_cam;
+        float u = p_2d[0] / p_2d[2] + static_cast<float>(projection_offset_x_);
+        float v = p_2d[1] / p_2d[2] + static_cast<float>(projection_offset_y_);
+
+        if (u >= 0 && u < camera_msg->width && v >= 0 && v < camera_msg->height) {
+            uint8_t class_id = camera_msg->data[static_cast<int>(v) * camera_msg->width + static_cast<int>(u)];
+            if (class_id > 0) { votes[class_id]++; valid_points++; }
+            min_uv[0] = std::min(min_uv[0], u); min_uv[1] = std::min(min_uv[1], v);
+            max_uv[0] = std::max(max_uv[0], u); max_uv[1] = std::max(max_uv[1], v);
+        }
+    }
+
+    uint8_t best_mask_class = 0;
+    int max_votes = 0;
+    for (auto const& [cls, count] : votes) {
+        if (count > max_votes) { max_votes = count; best_mask_class = cls; }
+    }
+
+    // BB Integration: Check if the cluster projection overlaps with a BB
+    uint8_t best_bb_class = 0;
+    float max_iou = 0.0f;
+    for (const auto& det : detection_msg->detections) {
+        float bb_x = det.bbox.center.position.x - det.bbox.size_x/2.0f;
+        float bb_y = det.bbox.center.position.y - det.bbox.size_y/2.0f;
+        float bb_w = det.bbox.size_x;
+        float bb_h = det.bbox.size_y;
+
+        // Simple Intersection over Cluster projection
+        float inter_x1 = std::max(min_uv[0], bb_x);
+        float inter_y1 = std::max(min_uv[1], bb_y);
+        float inter_x2 = std::min(max_uv[0], bb_x + bb_w);
+        float inter_y2 = std::min(max_uv[1], bb_y + bb_h);
+
+        if (inter_x2 > inter_x1 && inter_y2 > inter_y1) {
+            float inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1);
+            if (inter_area > max_iou) {
+                max_iou = inter_area;
+                if (!det.results.empty()) best_bb_class = std::stoi(det.results[0].hypothesis.class_id) + 1;
+            }
+        }
+    }
+
+    if (best_mask_class == best_bb_class && best_mask_class > 0) return best_mask_class;
+    if (max_votes > indices.size() * 0.4) return best_mask_class; 
+    if (best_bb_class > 0 && max_iou > 100.0) return best_bb_class; 
+
+    return 0;
+}
+
+void LidarCameraFusionNode::publishMarkers(const std::vector<ConeDetection>& detections, const std_msgs::msg::Header& header) {
+    auto markers = std::make_unique<visualization_msgs::msg::MarkerArray>();
+    int id = 0;
+    for (const auto& det : detections) {
+        visualization_msgs::msg::Marker m;
+        m.header = header; m.ns = "fused_cones"; m.id = id++;
+        m.type = visualization_msgs::msg::Marker::CYLINDER;
+        m.action = visualization_msgs::msg::Marker::ADD;
+        m.pose.position.x = det.x; m.pose.position.y = det.y; m.pose.position.z = det.z;
+        m.scale.x = 0.2; m.scale.y = 0.2; m.scale.z = 0.35;
+        m.color.a = 1.0;
+        switch (det.class_id) {
+            case 1: m.color.b = 1.0; break;
+            case 2: m.color.r = 1.0; m.color.g = 1.0; break;
+            case 3: m.color.r = 1.0; m.color.g = 0.5; break;
+            case 4: m.color.r = 1.0; break;
+            default: m.color.r = 0.5; m.color.g = 0.5; m.color.b = 0.5; break;
+        }
+        markers->markers.push_back(m);
+    }
+    visualization_msgs::msg::Marker del;
+    del.header = header; del.ns = "fused_cones"; del.action = visualization_msgs::msg::Marker::DELETEALL;
+    markers->markers.insert(markers->markers.begin(), del);
+    marker_pub_->publish(std::move(markers));
 }
 
 } // namespace fs_fusion

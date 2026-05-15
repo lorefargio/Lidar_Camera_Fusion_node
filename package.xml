@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
-<package format3>
+<package format="3">
   <name>lidar_camera_fusion_node</name>
   <version>1.0.0</version>
   <description>High-performance Lidar-Camera Fusion for Formula Student Driverless using Zero-Copy IPC</description>
@@ -12,6 +12,7 @@
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
   <depend>sensor_msgs</depend>
+  <depend>vision_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>message_filters</depend>

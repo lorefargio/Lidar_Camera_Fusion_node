@@ -21,11 +21,12 @@ def generate_launch_description():
         'bag_path', default_value='',
         description='Path to the rosbag directory')
 
-    # 3. Calibration Parameters (Example values for ZED + Velodyne)
-    # These should be tuned after the calibration step
+    # 3. Calibration Parameters (ZED + Lidar Calibration Output)
     fusion_params = {
-        'extrinsic_translation': [0.1, 0.0, 0.05], # X, Y, Z in meters
-        'extrinsic_rotation_rpy': [0.0, 1.57, -1.57], # Roll, Pitch, Yaw in radians
+        'extrinsic_rotation': [0.999743, 0.0226629, 7.2829e-10, 8.06016e-10, -3.42052e-09, -1, -0.0226629, 0.999743, -3.43791e-09],
+        'extrinsic_translation': [0.0498833, -0.10403, -0.0324321],
+        'projection_offset_x': 0.0,
+        'projection_offset_y': 0.0,
     }
 
     # 4. Composable Node Container (ENABLES ZERO-COPY IPC)
