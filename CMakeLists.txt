@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(lidar_camera_fusion_node)
+project(lidar_camera_fusion)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-O3 -Wall -Wextra -Wpedantic)
@@ -32,6 +32,11 @@ find_package(OpenMP QUIET)
 # Create Shared Library for ROS 2 Component
 add_library(lidar_camera_fusion_component SHARED
   src/lidar_camera_fusion_node.cpp
+  src/clock_aligner.cpp
+  src/data_cache.cpp
+  src/transform_manager.cpp
+  src/fusion_engine.cpp
+  src/visualizer_hud.cpp
 )
 target_compile_definitions(lidar_camera_fusion_component
   PRIVATE "LIDAR_CAMERA_FUSION_NODE_BUILDING_DLL")
