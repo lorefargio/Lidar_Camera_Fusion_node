@@ -1,4 +1,5 @@
 #include "data_cache.hpp"
+#include <iostream>
 
 namespace fs_fusion {
 
@@ -136,9 +137,15 @@ sensor_msgs::msg::PointCloud2::ConstSharedPtr DataCache::matchConePoints(uint64_
 
     // Since they come from the same LiDAR scan, they must have the exact same timestamp (tolerance: 10 ms)
     static constexpr int64_t kMaxLidarWindowNs = 10000000LL; // 10 ms
-    if (best_cloud && std::abs(static_cast<int64_t>(best_ts) - static_cast<int64_t>(t_lidar_aligned_ts)) <= kMaxLidarWindowNs) {
+    int64_t diff = std::abs(static_cast<int64_t>(best_ts) - static_cast<int64_t>(t_lidar_aligned_ts));
+    if (best_cloud && diff <= kMaxLidarWindowNs) {
         return best_cloud;
     }
+    
+    std::cerr << "[DEBUG DATA_CACHE] Match failed! Target: " << t_lidar_aligned_ts 
+              << ", Best found: " << best_ts 
+              << ", Diff: " << (static_cast<int64_t>(best_ts) - static_cast<int64_t>(t_lidar_aligned_ts)) / 1e6 << " ms"
+              << ", Cache size: " << cone_points_cache_.size() << std::endl;
     return nullptr;
 }
 

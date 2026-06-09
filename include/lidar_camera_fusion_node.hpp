@@ -82,9 +82,18 @@ private:
     uint64_t last_matched_raw_img_ts_{0};
     uint64_t video_first_lidar_ts_ns_{0};
     int video_ts_sample_count_{0};
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr pending_obstacles_msg_{nullptr};
 
     // Rolling latency profiling history
     std::vector<double> latency_history_;
+
+    // Message counters for final statistics report
+    size_t count_obstacles_received_{0};
+    size_t count_cone_points_received_{0};
+    size_t count_raw_images_received_{0};
+    size_t count_camera_masks_received_{0};
+    size_t count_detections_received_{0};
+    size_t count_frames_processed_{0};
 
     // Callbacks
     void lidarObstaclesCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);

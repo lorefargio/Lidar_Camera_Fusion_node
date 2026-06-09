@@ -161,6 +161,19 @@ LidarCameraFusionNode::~LidarCameraFusionNode() {
             "==================================================================================",
             latency_history_.size(), mean, std_dev, p99);
     }
+
+    RCLCPP_INFO(this->get_logger(),
+        "\n=================== MESSAGE PROCESSING STATISTICS ===================\n"
+        "  - /perception/obstacles (LiDAR master) received : %zu\n"
+        "  - /perception/cone_points (LiDAR detail) received : %zu\n"
+        "  - Raw images (/zed/...) received/cached          : %zu\n"
+        "  - Camera masks received/cached                   : %zu\n"
+        "  - YOLO detections received/cached               : %zu\n"
+        "  - Total frames successfully fused & processed    : %zu\n"
+        "=====================================================================",
+        count_obstacles_received_, count_cone_points_received_,
+        count_raw_images_received_, count_camera_masks_received_,
+        count_detections_received_, count_frames_processed_);
 }
 
 void LidarCameraFusionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
@@ -171,6 +184,7 @@ void LidarCameraFusionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInf
 }
 
 void LidarCameraFusionNode::rawImageCallback(const sensor_msgs::msg::Image::ConstSharedPtr msg) {
+    count_raw_images_received_++;
     camera_width_ = msg->width;
     camera_height_ = msg->height;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
@@ -178,21 +192,42 @@ void LidarCameraFusionNode::rawImageCallback(const sensor_msgs::msg::Image::Cons
 }
 
 void LidarCameraFusionNode::conePointsCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+    count_cone_points_received_++;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
     data_cache_->addConePoints(ts, msg);
+
+    // If we have a pending obstacles message, check if its timestamp matches the newly arrived detail points
+    if (pending_obstacles_msg_) {
+        uint64_t t_pending = pending_obstacles_msg_->header.stamp.sec * 1000000000ULL + pending_obstacles_msg_->header.stamp.nanosec;
+        if (std::abs(static_cast<int64_t>(ts) - static_cast<int64_t>(t_pending)) <= 10000000LL) { // 10 ms tolerance
+            int64_t timeshift_ns = static_cast<int64_t>(timeshift_ms_ * 1e6);
+            uint64_t t_lidar_aligned = static_cast<uint64_t>(static_cast<int64_t>(t_pending) + timeshift_ns);
+
+            sensor_msgs::msg::Image::ConstSharedPtr matched_mask = data_cache_->matchCameraMask(t_lidar_aligned, 500000000LL);
+            vision_msgs::msg::Detection2DArray::ConstSharedPtr matched_det = data_cache_->matchDetection(t_lidar_aligned, 500000000LL);
+
+            if (matched_mask && matched_det) {
+                fusionCallback(pending_obstacles_msg_, matched_mask, matched_det);
+            }
+            pending_obstacles_msg_ = nullptr;
+        }
+    }
 }
 
 void LidarCameraFusionNode::cameraMaskCallback(const sensor_msgs::msg::Image::ConstSharedPtr msg) {
+    count_camera_masks_received_++;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
     data_cache_->addCameraMask(ts, msg);
 }
 
 void LidarCameraFusionNode::detectionCallback(const vision_msgs::msg::Detection2DArray::ConstSharedPtr msg) {
+    count_detections_received_++;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
     data_cache_->addDetection(ts, msg);
 }
 
 void LidarCameraFusionNode::lidarObstaclesCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+    count_obstacles_received_++;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
 
     // Deduplication step to discard raw message duplicates instantly
@@ -214,7 +249,15 @@ void LidarCameraFusionNode::lidarObstaclesCallback(const sensor_msgs::msg::Point
         return;
     }
 
-    fusionCallback(msg, matched_mask, matched_det);
+    // Try to match detail points immediately
+    auto cone_points_msg = data_cache_->matchConePoints(ts);
+    if (cone_points_msg) {
+        fusionCallback(msg, matched_mask, matched_det);
+        pending_obstacles_msg_ = nullptr;
+    } else {
+        // Cache this obstacles message and wait for the detail points callback to trigger the fusion
+        pending_obstacles_msg_ = msg;
+    }
 }
 
 void LidarCameraFusionNode::fusionCallback(
@@ -246,15 +289,7 @@ void LidarCameraFusionNode::fusionCallback(
     int64_t match_window = kMatchWindowNs;
 
     raw_img_msg = data_cache_->matchRawImage(t_ref, match_window);
-
-    // Implement retry loop with small sleep to resolve race condition with concurrently published cone points
-    for (int retry = 0; retry < 5; ++retry) {
-        cone_points_msg = data_cache_->matchConePoints(t_lidar_aligned_ts);
-        if (cone_points_msg) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    cone_points_msg = data_cache_->matchConePoints(t_lidar_aligned_ts);
 
     bool process_render = do_render;
     if (raw_img_msg) {
@@ -496,6 +531,7 @@ void LidarCameraFusionNode::fusionCallback(
     auto end_time = std::chrono::high_resolution_clock::now();
     double elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
     latency_history_.push_back(elapsed_ms);
+    count_frames_processed_++;
 
     int blue_c=0, fallen_c=0, orange_c=0, big_orange_c=0, yellow_c=0;
     for (const auto& det : final_detections) {

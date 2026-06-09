@@ -24,7 +24,7 @@ def generate_launch_description():
     )
 
     roll_arg = DeclareLaunchArgument(
-        'roll', default_value='-0.4',
+        'roll', default_value='-0.25',
         description='Fine-tune roll correction for extrinsic rotation in degrees'
     )
     
@@ -34,7 +34,7 @@ def generate_launch_description():
     )
     
     yaw_arg = DeclareLaunchArgument(
-        'yaw', default_value='0.3',
+        'yaw', default_value='0.25',
         description='Fine-tune yaw correction for extrinsic rotation in degrees'
     )
 
