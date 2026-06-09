@@ -73,6 +73,8 @@ public:
         const Eigen::Matrix<double, 3, 4>& P_rect,
         int camera_width, int camera_height,
         double max_depth,
+        double camera_depth_clustering_tol,
+        double camera_depth_coherence_tol,
         cv::Mat& z_buffer_out,
         std::vector<ConeDetection>& out_camera_only_cones,
         std::map<uint8_t, int>& out_cone_counts);

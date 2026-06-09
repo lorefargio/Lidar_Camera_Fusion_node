@@ -24,7 +24,7 @@ def generate_launch_description():
     )
 
     roll_arg = DeclareLaunchArgument(
-        'roll', default_value='-0.25',
+        'roll', default_value='0.0',
         description='Fine-tune roll correction for extrinsic rotation in degrees'
     )
     
@@ -34,7 +34,7 @@ def generate_launch_description():
     )
     
     yaw_arg = DeclareLaunchArgument(
-        'yaw', default_value='0.25',
+        'yaw', default_value='0.3',
         description='Fine-tune yaw correction for extrinsic rotation in degrees'
     )
 
@@ -66,6 +66,16 @@ def generate_launch_description():
     video_fps_arg = DeclareLaunchArgument(
         'video_fps', default_value='10.0',
         description='Frame rate of the written output video'
+    )
+    
+    camera_depth_clustering_tol_arg = DeclareLaunchArgument(
+        'camera_depth_clustering_tol', default_value='0.6',
+        description='Tolerance gap for 1D camera-only depth clustering in meters'
+    )
+    
+    camera_depth_coherence_tol_arg = DeclareLaunchArgument(
+        'camera_depth_coherence_tol', default_value='0.2',
+        description='Max relative error percentage between LiDAR cluster depth and monocular expected depth (e.g. 0.2 is 20%)'
     )
 
     # Rosbag Playback Arguments
@@ -109,6 +119,8 @@ def generate_launch_description():
                     'point_size': LaunchConfiguration('point_size'),
                     'fallback_static_tf': LaunchConfiguration('fallback_static_tf'),
                     'video_fps': LaunchConfiguration('video_fps'),
+                    'camera_depth_clustering_tol': LaunchConfiguration('camera_depth_clustering_tol'),
+                    'camera_depth_coherence_tol': LaunchConfiguration('camera_depth_coherence_tol'),
                     # Expose physical vehicle calibration matrices directly
                     'extrinsic_rotation': [0.999743, 0.0226629, 7.2829e-10, 8.06016e-10, -3.42052e-09, -1.0, -0.0226629, 0.999743, -3.43791e-09],
                     'extrinsic_translation': [0.0543494, -0.0235914, -0.0488917],
@@ -140,6 +152,8 @@ def generate_launch_description():
         point_size_arg,
         fallback_static_tf_arg,
         video_fps_arg,
+        camera_depth_clustering_tol_arg,
+        camera_depth_coherence_tol_arg,
         use_bag_arg,
         bag_path_arg,
         container,

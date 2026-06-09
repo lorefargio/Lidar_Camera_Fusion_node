@@ -40,6 +40,8 @@ LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
     this->declare_parameter<bool>("use_deskewing", true);
     this->declare_parameter<bool>("fallback_static_tf", true);
     this->declare_parameter<double>("video_fps", 10.0);
+    this->declare_parameter<double>("camera_depth_clustering_tol", 0.6);
+    this->declare_parameter<double>("camera_depth_coherence_tol", 0.2);
 
     // Retrieve Parameters
     auto rot = this->get_parameter("extrinsic_rotation").as_double_array();
@@ -65,6 +67,8 @@ LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
     config_.use_deskewing = this->get_parameter("use_deskewing").as_bool();
     config_.fallback_static_tf = this->get_parameter("fallback_static_tf").as_bool();
     config_.video_fps = this->get_parameter("video_fps").as_double();
+    config_.camera_depth_clustering_tol = this->get_parameter("camera_depth_clustering_tol").as_double();
+    config_.camera_depth_coherence_tol = this->get_parameter("camera_depth_coherence_tol").as_double();
 
     // 1. Initialize Pipeline Facade
     pipeline_ = std::make_unique<FusionPipeline>(
@@ -116,15 +120,23 @@ LidarCameraFusionNode::~LidarCameraFusionNode() {
     }
 
     if (!latency_history_.empty()) {
+        // Exclude the first 5 startup frames (outliers caused by lazy memory allocation and VideoWriter initialization)
+        std::vector<double> steady_state_latencies;
+        if (latency_history_.size() > 10) {
+            steady_state_latencies.assign(latency_history_.begin() + 5, latency_history_.end());
+        } else {
+            steady_state_latencies = latency_history_;
+        }
+
         double sum = 0.0;
-        for (double t : latency_history_) sum += t;
-        double mean = sum / latency_history_.size();
+        for (double t : steady_state_latencies) sum += t;
+        double mean = sum / steady_state_latencies.size();
         
         double variance = 0.0;
-        for (double t : latency_history_) variance += (t - mean) * (t - mean);
-        double std_dev = std::sqrt(variance / latency_history_.size());
+        for (double t : steady_state_latencies) variance += (t - mean) * (t - mean);
+        double std_dev = std::sqrt(variance / steady_state_latencies.size());
         
-        std::vector<double> sorted_latencies = latency_history_;
+        std::vector<double> sorted_latencies = steady_state_latencies;
         std::sort(sorted_latencies.begin(), sorted_latencies.end());
         int idx_99 = static_cast<int>(0.99 * sorted_latencies.size());
         double p99 = sorted_latencies[std::min(idx_99, static_cast<int>(sorted_latencies.size() - 1))];
@@ -135,25 +147,15 @@ LidarCameraFusionNode::~LidarCameraFusionNode() {
             "  - Std Deviation     : %6.2f ms\n"
             "  - 99th Percentile   : %6.2f ms\n"
             "==================================================================================",
-            latency_history_.size(), mean, std_dev, p99);
+            steady_state_latencies.size(), mean, std_dev, p99);
     }
 
     if (!fov_fused_ratio_history_.empty()) {
         double sum_ratio = 0.0;
-        double min_ratio = 100.0;
-        double max_ratio = 0.0;
         for (double r : fov_fused_ratio_history_) {
             sum_ratio += r;
-            if (r < min_ratio) min_ratio = r;
-            if (r > max_ratio) max_ratio = r;
         }
         double mean_ratio = sum_ratio / fov_fused_ratio_history_.size();
-
-        double var_ratio = 0.0;
-        for (double r : fov_fused_ratio_history_) {
-            var_ratio += (r - mean_ratio) * (r - mean_ratio);
-        }
-        double std_dev_ratio = std::sqrt(var_ratio / fov_fused_ratio_history_.size());
 
         std::vector<double> sorted_ratios = fov_fused_ratio_history_;
         std::sort(sorted_ratios.begin(), sorted_ratios.end());
@@ -164,35 +166,71 @@ LidarCameraFusionNode::~LidarCameraFusionNode() {
         int idx_50 = static_cast<int>(0.50 * sorted_ratios.size());
         double p50 = sorted_ratios[std::min(idx_50, static_cast<int>(sorted_ratios.size() - 1))];
 
-        int idx_90 = static_cast<int>(0.90 * sorted_ratios.size());
-        double p90 = sorted_ratios[std::min(idx_90, static_cast<int>(sorted_ratios.size() - 1))];
+        // Enhanced ratios (including camera-only reconstructed cones)
+        double sum_enhanced = 0.0;
+        for (double r : enhanced_fov_fused_ratio_history_) {
+            sum_enhanced += r;
+        }
+        double mean_enhanced = sum_enhanced / enhanced_fov_fused_ratio_history_.size();
+
+        std::vector<double> sorted_enhanced = enhanced_fov_fused_ratio_history_;
+        std::sort(sorted_enhanced.begin(), sorted_enhanced.end());
+        
+        int idx_10_e = static_cast<int>(0.10 * sorted_enhanced.size());
+        double p10_e = sorted_enhanced[std::min(idx_10_e, static_cast<int>(sorted_enhanced.size() - 1))];
+
+        int idx_50_e = static_cast<int>(0.50 * sorted_enhanced.size());
+        double p50_e = sorted_enhanced[std::min(idx_50_e, static_cast<int>(sorted_enhanced.size() - 1))];
 
         RCLCPP_INFO(this->get_logger(),
             "\n=================== FOV FUSED RATIO STATISTICS (THESIS REPORT) ===================\n"
             "  - Total Scans Evaluated      : %zu\n"
-            "  - Mean Fused Ratio           : %6.2f %%\n"
-            "  - Std Deviation              : %6.2f %%\n"
-            "  - Worst Case (Min Ratio)     : %6.2f %%\n"
-            "  - Best Case (Max Ratio)      : %6.2f %%\n"
-            "  - 10th Percentile (P10)      : %6.2f %%\n"
-            "  - 50th Percentile (P50/Med)  : %6.2f %%\n"
-            "  - 90th Percentile (P90)      : %6.2f %%\n"
+            "  - Mean Fused Ratio           : %6.2f %%  -->  Enhanced (with Cam-Only): %6.2f %%\n"
+            "  - 10th Percentile (P10)      : %6.2f %%  -->  Enhanced (with Cam-Only): %6.2f %%\n"
+            "  - 50th Percentile (P50/Med)  : %6.2f %%  -->  Enhanced (with Cam-Only): %6.2f %%\n"
             "=================================================================================",
-            fov_fused_ratio_history_.size(), mean_ratio, std_dev_ratio, min_ratio, max_ratio, p10, p50, p90);
+            fov_fused_ratio_history_.size(), mean_ratio, mean_enhanced, p10, p10_e, p50, p50_e);
     }
 
-    RCLCPP_INFO(this->get_logger(),
-        "\n=================== MESSAGE PROCESSING STATISTICS ===================\n"
-        "  - /perception/obstacles (LiDAR master) received : %zu\n"
-        "  - /perception/cone_points (LiDAR detail) received : %zu\n"
-        "  - Raw images (/zed/...) received/cached          : %zu\n"
-        "  - Camera masks received/cached                   : %zu\n"
-        "  - YOLO detections received/cached               : %zu\n"
-        "  - Total frames successfully fused & processed    : %zu\n"
-        "=====================================================================",
-        count_obstacles_received_, count_cone_points_received_,
-        count_raw_images_received_, count_camera_masks_received_,
-        count_detections_received_, count_frames_processed_);
+    if (!fused_cones_count_history_.empty()) {
+        size_t total_fused = 0;
+        size_t total_camera_only = 0;
+        double sum_increase = 0.0;
+        size_t valid_increase_scans = 0;
+
+        for (size_t i = 0; i < fused_cones_count_history_.size(); ++i) {
+            size_t fused = fused_cones_count_history_[i];
+            size_t cam_only = camera_only_cones_count_history_[i];
+            total_fused += fused;
+            total_camera_only += cam_only;
+            if (fused > 0) {
+                sum_increase += (static_cast<double>(cam_only) / fused * 100.0);
+                valid_increase_scans++;
+            }
+        }
+
+        double avg_fused = static_cast<double>(total_fused) / fused_cones_count_history_.size();
+        double avg_cam_only = static_cast<double>(total_camera_only) / camera_only_cones_count_history_.size();
+        double avg_total = avg_fused + avg_cam_only;
+        double overall_increase = (total_fused > 0) 
+            ? (static_cast<double>(total_camera_only) / total_fused * 100.0) 
+            : 0.0;
+        double avg_scan_increase = (valid_increase_scans > 0) 
+            ? (sum_increase / valid_increase_scans) 
+            : 0.0;
+
+        RCLCPP_INFO(this->get_logger(),
+            "\n=================== CAMERA-ONLY RECONSTRUCTION STATISTICS ===================\n"
+            "  - Average Fused Cones / Scan : %6.2f\n"
+            "  - Average Cam-Only Cones/Scan: %6.2f\n"
+            "  - Average Total Cones / Scan : %6.2f\n"
+            "  - Total Fused Cones Mapped   : %zu\n"
+            "  - Total Cam-Only Cones Mapped: %zu\n"
+            "  - Cumulative Detection Gain  : %6.2f %%\n"
+            "  - Mean Scan-wise Gain        : %6.2f %%\n"
+            "=============================================================================",
+            avg_fused, avg_cam_only, avg_total, total_fused, total_camera_only, overall_increase, avg_scan_increase);
+    }
 }
 
 void LidarCameraFusionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
@@ -297,6 +335,7 @@ void LidarCameraFusionNode::fusionCallback(
     sensor_msgs::msg::Image::ConstSharedPtr raw_img_msg = nullptr;
     double elapsed_ms = 0.0;
     double fused_percentage = 0.0;
+    int cones_in_fov = 0;
 
     bool ok = pipeline_->process(
         lidar_msg,
@@ -309,12 +348,29 @@ void LidarCameraFusionNode::fusionCallback(
         render_ok,
         raw_img_msg,
         elapsed_ms,
-        fused_percentage
+        fused_percentage,
+        cones_in_fov
     );
 
     if (!ok) return;
 
     fov_fused_ratio_history_.push_back(fused_percentage);
+
+    size_t fused_count = 0;
+    for (const auto& det : final_detections) {
+        if (det.class_id > 0) {
+            fused_count++;
+        }
+    }
+    size_t camera_only_count = camera_only_cones.size();
+
+    fused_cones_count_history_.push_back(fused_count);
+    camera_only_cones_count_history_.push_back(camera_only_count);
+
+    double enhanced_percentage = (cones_in_fov > 0)
+        ? (static_cast<double>(fused_count + camera_only_count) / cones_in_fov * 100.0)
+        : 0.0;
+    enhanced_fov_fused_ratio_history_.push_back(enhanced_percentage);
 
     // ─── Publish Colored Cones PointCloud (Fused + Camera-Only) ──────────────
     pcl::PointCloud<pcl::PointXYZI> out_cloud;

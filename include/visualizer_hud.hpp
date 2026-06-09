@@ -87,7 +87,11 @@ public:
         const Eigen::Matrix4d& T_lidar_to_camera_opt,
         const Eigen::Matrix<double, 3, 4>& P_rect,
         const Eigen::Vector3d& imu_accel,
-        const cv::Mat& z_buffer);
+        const cv::Mat& z_buffer,
+        bool vio_active = false,
+        double vio_linear_comp = 0.0,
+        double vio_angular_comp = 0.0,
+        double estimated_vio_latency_ms = 0.0);
 
 private:
     rclcpp::Logger logger_;

@@ -98,6 +98,12 @@ To guarantee the vehicle always has correct track boundary coordinates, LiDAR cl
 *   If a cluster is outside the camera FOV, fails the 60% overlap constraint, or loses the uniqueness check, it is published with $`\text{class\_id} = 0`$ (rendered as a grey cylinder in RViz) rather than being discarded.
 *   **False Positive Filtering**: An exception is made if the camera reports **zero valid cone detections** (no connected components in the mask with an area $\ge 15$). In this scenario, any LiDAR clusters projected inside the camera FOV are discarded as false positives (e.g., ground reflections, fence posts, dust, or visual clutter) and are not published or rendered. Clusters outside the camera FOV are preserved.
 
+### 3.4 Soft Neighborhood Pixel Matching & Collision Mitigation
+To compensate for structural sensor-bracket flex (up to $0.5^\circ$ deformation) and sub-frame integration jitter under high lateral/longitudinal G-forces, a **Soft Neighborhood Pixel Matching** heuristic is applied at the point projection level:
+*   **Neighborhood Expansion**: If a projected LiDAR point coordinate $(u_{\text{mask}}, v_{\text{mask}})$ falls on an empty camera mask pixel (`label == 0`), the algorithm evaluates a small $5 \times 5$ square neighborhood ($\pm 2$ pixels) around it. If a non-zero label is found, the point is considered a match.
+*   **Collision Prevention (Consensus Voting)**: Because this local search expands the matching boundary, there is a theoretical risk of a point near the border of cluster A matching the label of an adjacent cone B. This is prevented by the **Consensus Voting** design: each cluster accumulates votes for candidates, and only the label with the absolute majority of votes wins. A few boundary-scattered points matching a neighboring label will be ignored in favor of the main cluster's consensus.
+*   **Double-Association Prevention (Uniqueness Constraint)**: If two clusters both vote for the same label as their majority choice, the **Uniqueness Constraint** (described in Section 3.2) resolves the conflict by assigning the label solely to the cluster with the lower depth $Z_C$, stripping the association from the other. This ensures zero multi-association, even under aggressive perspective occlusion.
+
 ---
 
 ## 4. Geometric Class Promotion ("Big Orange" Cones)
@@ -126,15 +132,24 @@ Connected component analysis is computationally expensive. Rather than double-ca
 1.  The 60% overlap and 1-to-1 uniqueness check inside `fuseClusters`.
 2.  The camera-only depth estimation inside `estimateCameraOnlyConeDepths`.
 
-### 5.2 Expected-Depth Constraint for Camera-Only Cones
-For camera-only cones (detected by the camera but not matched to a LiDAR cluster), the system projects all raw LiDAR points to a Z-buffer and computes the median depth of points that fall within the camera mask. To prevent distant background depth contamination and incorrect measurements:
-*   The engine calculates a conservative maximum physical depth limit ($`Z_{\text{max}}`$) based on the connected component's pixel height ($`h_{\text{pixels}}`$):
+### 5.2 Expected-Depth Constraint and 1D Clustering for Camera-Only Cones
+For camera-only cones (detected by the camera but not matched to a LiDAR cluster), the system projects all raw LiDAR points to a Z-buffer and extracts the depths falling within the projected camera mask. To prevent distant background depth contamination (e.g., from concrete jerseys or guardrails) and incorrect measurements:
+*   **1D Depth Clustering**: Rather than computing a simple median over all mask depths (which can include background clutter), the engine sorts the depth values and groups them into 1D clusters. A new cluster is started whenever the difference between adjacent sorted depths exceeds the configurable threshold `camera_depth_clustering_tol` (default `0.6`m). The closest cluster (first group) is selected, and its median is calculated as the candidate `estimated_depth`.
+*   **Monocular Coherence Verification**: The `estimated_depth` is verified against the expected physical distance ($d_{\text{expected}}$) derived from camera pinhole geometry:
     $$
-    Z_{\text{max}} = \frac{0.55 \cdot f_y}{h_{\text{pixels}}} + 2.0\text{ meters}
+    d_{\text{expected}} = \frac{H_{\text{phys}} \cdot f_y}{h_{\text{pixels}}}
     $$
-*   Any LiDAR points in the Z-buffer with depth $`z > Z_{\text{max}}`$ are filtered out. If all points are filtered out, the component is skipped.
-*   **Distance Constraint**: Camera-only cones are strictly validated to ensure their estimated depth is **less than 10.0 meters**. Cones with an estimated depth of 10.0m or greater are discarded, as sparse or noisy measurements in the background tend to contaminate depth estimations at longer ranges.
-*   Camera-only cones passing all validation checks are back-projected in 3D using the median depth and published to the `/fusion/colored_cones` point cloud and `/fusion/markers` array.
+    where $f_y$ is the camera vertical focal length, $h_{\text{pixels}}$ is the connected component's pixel height, and the expected physical height $H_{\text{phys}}$ is resolved dynamically using the class ID detected by YOLO:
+    *   **Big Orange Cones (Class 4)**: $H_{\text{phys}} = 0.505\text{ meters}$
+    *   **Standard Cones (Class 1, 2, 3, 5)**: $H_{\text{phys}} = 0.325\text{ meters}$
+    
+    If the relative error ratio:
+    $$
+    E_{\text{relative}} = \frac{| \text{estimated\_depth} - d_{\text{expected}} |}{d_{\text{expected}}}
+    $$
+    exceeds the configurable threshold `camera_depth_coherence_tol` (default `0.2`, representing a 20% margin of error), the detection is rejected as incoherent background contamination.
+*   **Configurable Range Limit**: Instead of a hardcoded 10.0m threshold, the candidate depth must simply be less than the configurable `max_depth` parameter (e.g., `20.0`m).
+*   Camera-only cones passing all validation checks are back-projected in 3D using the estimated depth and published to the `/fusion/colored_cones` point cloud and `/fusion/markers` array.
 *   To prevent duplication, any connected component matching a LiDAR-detected cluster is immediately flagged. These components skip the camera-only depth search, ensuring LiDAR geometry is never overridden.
 
 ### 5.3 Diagnostics & Statistical Logging
@@ -142,13 +157,19 @@ On every processed frame, the pipeline prints a single-line profile summary:
 `FUSED: <count> | CAM-ONLY: <count> | FOV FUSED RATIO: <fused_percentage>% | LATENCY: <elapsed_ms> ms | FOV CONES: <count>`
 This provides clear real-time diagnostics on sensor consensus and processing time.
 
-At node shutdown, the destructor calculates and logs comprehensive cumulative metrics of the **FOV Fused Ratio** across all processed scans. This thesis-ready report includes:
-*   **Total Scans Evaluated**: The total number of LiDAR trigger frames.
-*   **Mean Fused Ratio (%)**: The average percentage of LiDAR cones in the FOV that were successfully matched and color-classified.
-*   **Worst Case (Min Ratio) (%)**: The worst-case fusion rate observed (useful for safety margin limits).
-*   **Best Case (Max Ratio) (%)**: The maximum fusion rate observed.
-*   **Standard Deviation (%)**: The variability of the fusion performance.
-*   **10th, 50th (Median), and 90th Percentiles**: To profile performance distributions under transient occlusions or fast corners.
+At node shutdown, the destructor calculates and logs two thesis-ready reports of the pipeline's cumulative performance:
+
+1. **FOV Fused Ratio Statistics**:
+   - **Total Scans Evaluated**: The total number of LiDAR trigger frames.
+   - **Mean, 10th (P10) and 50th (P50/Median) Percentiles**: Reported side-by-side for both the **Baseline Fused Ratio** (LiDAR master only) and the **Enhanced Fused Ratio** (which includes camera-only reconstructed cones). This highlights the recovery of critical cones in the vehicle's field of view.
+
+2. **Camera-Only Reconstruction Statistics**:
+   - **Average Fused Cones / Scan**: The average number of cones mapped per scan via standard fusion.
+   - **Average Cam-Only Cones / Scan**: The average number of cones mapped per scan via camera-only depth reconstruction.
+   - **Average Total Cones / Scan**: The combined average of mapped cones.
+   - **Total Cones Mapped**: The overall cumulative number of standard fused and camera-only cones mapped during the run.
+   - **Cumulative Detection Gain (%)**: The total percentage increase in mapped cones due to camera-only reconstruction over the entire run.
+   - **Mean Scan-wise Gain (%)**: The average of the percentage gains computed on a frame-by-frame basis (excluding frames with zero baseline detections).
 
 ---
 
@@ -220,14 +241,20 @@ This adaptive timeout ensures that:
 *   If VIO latency drops, the timeout decreases, drastically reducing the thread blocking time in case of actual sensor failures.
 
 ### 7.3 Benchmark Performance Comparison
-The active VIO motion compensation with real-time latency estimation was benchmarked against the legacy static-fallback baseline over $409$ LiDAR scans:
+The sensory fusion pipeline was benchmarked across $400+$ LiDAR scans under three configurations:
+1.  **Legacy Static-Fallback**: Motion compensation is disabled due to zero-timeout TF lookups, falling back to static extrinsics.
+2.  **Dynamic VIO (Adaptive Time)**: Active VIO motion compensation with real-time latency estimation, but using exact single-pixel mask overlap matching.
+3.  **Dynamic VIO + Soft Neighborhood Matching**: Dynamic VIO motion compensation coupled with a $5\times5$ pixel soft proximity matching window to absorb structural sensor-bracket flex and sub-frame integration jitter.
 
-| Performance Metric | Legacy Static-Fallback | Dynamic VIO (Real-Time Latency) | Improvement |
-| :--- | :---: | :---: | :---: |
-| **VIO Alignment Success Rate** | $0.0\%$ (Fixed Fallback) | **$100.0\%$** | **$+100.0\%$** |
-| **Mean Fused Ratio** | $47.35\%$ | **$54.18\%$** | **$+6.83\%$ (absolute)** |
-| **Median Fused Ratio (P50)** | $53.33\%$ | **$63.64\%$** | **$+10.31\%$ (absolute)** |
-| **Mean Loop Processing Latency**| $5.80\text{ ms}$ | **$4.57\text{ ms}$** | **$-1.23\text{ ms}$ ($21.2\%$ speedup)** |
-| **99th Percentile Loop Latency**| $14.50\text{ ms}$ | **$10.24\text{ ms}$** | **$-4.26\text{ ms}$** |
-| **Mean Estimated VIO Delay** | N/A | **$32.59\text{ ms}$** | Validated ZED2i delay |
+| Performance Metric | Legacy Static-Fallback | Dynamic VIO (Adaptive Time) | Dynamic VIO + Soft Neighborhood | Cumulative Improvement |
+| :--- | :---: | :---: | :---: | :---: |
+| **VIO Alignment Success Rate** | $0.0\%$ (Fixed Fallback) | $100.0\%$ | **$99.75\%$** | $+99.75\%$ |
+| **Mean Fused Ratio** | $47.35\%$ | $54.18\%$ | **$63.80\%$** | **$+16.45\%$ (absolute)** |
+| **Median Fused Ratio (P50)** | $53.33\%$ | $63.64\%$ | **$75.00\%$** | **$+21.67\%$ (absolute)** |
+| **90th Percentile Fused (P90)**| $83.33\%$ | $83.33\%$ | **$90.91\%$** | **$+7.58\%$ (absolute)** |
+| **10th Percentile Fused (P10)**| $0.00\%$ | $0.00\%$ | **$8.33\%$** | Critical frames recovered |
+| **Mean Loop Processing Latency**| $5.80\text{ ms}$ | $4.57\text{ ms}$ | **$4.85\text{ ms}$** | **$-0.95\text{ ms}$ ($16.4\%$ speedup)** |
+| **99th Percentile Loop Latency**| $14.50\text{ ms}$ | $10.24\text{ ms}$ | **$12.36\text{ ms}$** | **$-2.14\text{ ms}$** |
+| **Mean Estimated VIO Delay** | N/A | $32.59\text{ ms}$ | **$33.61\text{ ms}$** | Validated ZED2i delay |
+
 

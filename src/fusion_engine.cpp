@@ -201,6 +201,27 @@ void FusionEngine::fuseClusters(
             if (u_mask >= 0 && u_mask < labels.cols &&
                 v_mask >= 0 && v_mask < labels.rows) {
                 int label = labels.at<int>(v_mask, u_mask);
+
+                // If exact pixel is empty, search in a small 5x5 neighborhood (tolerance of +/- 2 pixels)
+                if (label == 0) {
+                    bool found = false;
+                    for (int dy = -2; dy <= 2 && !found; ++dy) {
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            if (dy == 0 && dx == 0) continue;
+                            int ny = v_mask + dy;
+                            int nx = u_mask + dx;
+                            if (nx >= 0 && nx < labels.cols && ny >= 0 && ny < labels.rows) {
+                                int nearby_label = labels.at<int>(ny, nx);
+                                if (nearby_label > 0 && nearby_label < num_labels) {
+                                    label = nearby_label;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (label > 0 && label < num_labels) {
                     // Check if point depth is physically consistent with this component's height!
                     double fy = P_rect(1, 1);
@@ -329,6 +350,8 @@ void FusionEngine::estimateCameraOnlyConeDepths(
     const Eigen::Matrix<double, 3, 4>& P_rect,
     int camera_width, int camera_height,
     double max_depth,
+    double camera_depth_clustering_tol,
+    double camera_depth_coherence_tol,
     cv::Mat& z_buffer_out,
     std::vector<ConeDetection>& out_camera_only_cones,
     std::map<uint8_t, int>& out_cone_counts) {
@@ -370,31 +393,7 @@ void FusionEngine::estimateCameraOnlyConeDepths(
         int area = stats.at<int>(label, cv::CC_STAT_AREA);
         if (area < 15) continue;
 
-        double fy = P_rect(1, 1);
-        double height_comp = stats.at<int>(label, cv::CC_STAT_HEIGHT) / scale_y;
-        double max_allowed_z = (0.55 * fy) / height_comp + 2.0;
-
-        // Extract median depth of LiDAR points within mask component
-        std::vector<float> depths;
-        depths.reserve(area);
-        for (int v = 0; v < mask_canvas.rows; ++v) {
-            for (int u = 0; u < mask_canvas.cols; ++u) {
-                if (labels.at<int>(v, u) != label) continue;
-                int uf = static_cast<int>(u / scale_x);
-                int vf = static_cast<int>(v / scale_y);
-                if (uf >= 0 && uf < camera_width && vf >= 0 && vf < camera_height) {
-                    float z = z_buffer.at<float>(vf, uf);
-                    if (std::isfinite(z) && z <= max_allowed_z) depths.push_back(z);
-                }
-            }
-        }
-        if (depths.empty()) continue;
-
-        std::sort(depths.begin(), depths.end());
-        float median_depth = depths[depths.size() / 2];
-        if (median_depth >= 10.0f) continue; // Reject camera-only cones at distances >= 10m
-
-        // Resolve classification class
+        // Resolve classification class FIRST to know the expected physical height
         int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
         int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
         uint8_t class_val = 0;
@@ -418,38 +417,95 @@ void FusionEngine::estimateCameraOnlyConeDepths(
             }
         }
 
-        if (class_val > 0) {
-            out_cone_counts[class_val]++;
-            
-            // Back-project camera centroid to 3D space using estimated median depth
-            if (cx_m >= 0 && cy_m >= 0 && P_rect(0, 0) > 0.0 && P_rect(1, 1) > 0.0) {
-                double u_f = cx_m / scale_x;
-                double v_f = cy_m / scale_y;
-                
-                double fx = P_rect(0, 0);
-                double fy = P_rect(1, 1);
-                double cx = P_rect(0, 2);
-                double cy = P_rect(1, 2);
-                double tx = P_rect(0, 3);
-                double ty = P_rect(1, 3);
+        if (class_val == 0) continue;
 
-                double z_c = median_depth;
-                double x_c = ((u_f - cx) * z_c - tx) / fx;
-                double y_c = ((v_f - cy) * z_c - ty) / fy;
+        double H_phys = (class_val == 4) ? 0.505 : 0.325;
 
-                Eigen::Vector4d p_cam(x_c, y_c, z_c, 1.0);
-                Eigen::Matrix4d T_cam_to_lidar = T_lidar_to_camera_opt.inverse();
-                Eigen::Vector4d p_l = T_cam_to_lidar * p_cam;
-
-                ConeDetection camera_cone;
-                camera_cone.x = static_cast<float>(p_l[0]);
-                camera_cone.y = static_cast<float>(p_l[1]);
-                camera_cone.z = static_cast<float>(p_l[2]);
-                camera_cone.class_id = class_val;
-                camera_cone.confidence = 0.8f;
-                
-                out_camera_only_cones.push_back(camera_cone);
+        // Extract all valid LiDAR depths within mask component
+        std::vector<float> depths;
+        depths.reserve(area);
+        for (int v = 0; v < mask_canvas.rows; ++v) {
+            for (int u = 0; u < mask_canvas.cols; ++u) {
+                if (labels.at<int>(v, u) != label) continue;
+                int uf = static_cast<int>(u / scale_x);
+                int vf = static_cast<int>(v / scale_y);
+                if (uf >= 0 && uf < camera_width && vf >= 0 && vf < camera_height) {
+                    float z = z_buffer.at<float>(vf, uf);
+                    if (std::isfinite(z) && z <= max_depth) {
+                        depths.push_back(z);
+                    }
+                }
             }
+        }
+        if (depths.empty()) continue;
+
+        // Sort depths to enable 1D clustering
+        std::sort(depths.begin(), depths.end());
+
+        // Group depths into 1D clusters where adjacent points are separated by <= camera_depth_clustering_tol
+        std::vector<std::vector<float>> depth_clusters;
+        std::vector<float> current_cluster;
+        current_cluster.push_back(depths[0]);
+
+        for (size_t i = 1; i < depths.size(); ++i) {
+            if (depths[i] - depths[i - 1] > camera_depth_clustering_tol) {
+                depth_clusters.push_back(current_cluster);
+                current_cluster.clear();
+            }
+            current_cluster.push_back(depths[i]);
+        }
+        depth_clusters.push_back(current_cluster);
+
+        // Pick the closest cluster (the first one)
+        const auto& closest_cluster = depth_clusters[0];
+
+        // Compute median depth of the closest cluster
+        float estimated_depth = closest_cluster[closest_cluster.size() / 2];
+
+        if (estimated_depth >= max_depth) continue;
+
+        // Verify estimated depth against monocular expected distance
+        double fy = P_rect(1, 1);
+        double height_comp = stats.at<int>(label, cv::CC_STAT_HEIGHT) / scale_y;
+        if (height_comp <= 0.0) continue;
+        double d_expected = (H_phys * fy) / height_comp;
+        if (d_expected <= 0.0) continue;
+        double relative_error = std::abs(estimated_depth - d_expected) / d_expected;
+
+        if (relative_error > camera_depth_coherence_tol) {
+            continue; // Reject depth due to coherence mismatch
+        }
+
+        // Keep track of counts
+        out_cone_counts[class_val]++;
+        
+        // Back-project camera centroid to 3D space using estimated depth
+        if (cx_m >= 0 && cy_m >= 0 && P_rect(0, 0) > 0.0 && P_rect(1, 1) > 0.0) {
+            double u_f = cx_m / scale_x;
+            double v_f = cy_m / scale_y;
+            
+            double fx = P_rect(0, 0);
+            double cx = P_rect(0, 2);
+            double cy = P_rect(1, 2);
+            double tx = P_rect(0, 3);
+            double ty = P_rect(1, 3);
+
+            double z_c = estimated_depth;
+            double x_c = ((u_f - cx) * z_c - tx) / fx;
+            double y_c = ((v_f - cy) * z_c - ty) / fy;
+
+            Eigen::Vector4d p_cam(x_c, y_c, z_c, 1.0);
+            Eigen::Matrix4d T_cam_to_lidar = T_lidar_to_camera_opt.inverse();
+            Eigen::Vector4d p_l = T_cam_to_lidar * p_cam;
+
+            ConeDetection camera_cone;
+            camera_cone.x = static_cast<float>(p_l[0]);
+            camera_cone.y = static_cast<float>(p_l[1]);
+            camera_cone.z = static_cast<float>(p_l[2]);
+            camera_cone.class_id = class_val;
+            camera_cone.confidence = 0.8f;
+            
+            out_camera_only_cones.push_back(camera_cone);
         }
     }
 }

@@ -66,7 +66,8 @@ public:
         bool& out_render_ok,
         sensor_msgs::msg::Image::ConstSharedPtr& out_raw_img_msg,
         double& out_elapsed_ms,
-        double& out_fused_percentage);
+        double& out_fused_percentage,
+        int& out_cones_in_fov);
 
     void shutdown();
 

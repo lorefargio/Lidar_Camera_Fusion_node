@@ -22,6 +22,8 @@ struct PipelineConfig {
     bool use_deskewing{true};
     bool fallback_static_tf{true};
     double video_fps{10.0};
+    double camera_depth_clustering_tol{0.6};
+    double camera_depth_coherence_tol{0.2};
 };
 
 } // namespace fs_fusion

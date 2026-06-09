@@ -63,6 +63,9 @@ private:
     // Rolling latency and FOV fused ratio profiling history
     std::vector<double> latency_history_;
     std::vector<double> fov_fused_ratio_history_;
+    std::vector<double> enhanced_fov_fused_ratio_history_;
+    std::vector<size_t> fused_cones_count_history_;
+    std::vector<size_t> camera_only_cones_count_history_;
 
     // Message counters for final statistics report
     size_t count_obstacles_received_{0};

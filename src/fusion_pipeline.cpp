@@ -82,13 +82,7 @@ void FusionPipeline::shutdown() {
         double ratio = (total > 0) ? (static_cast<double>(success) / total * 100.0) : 0.0;
         
         RCLCPP_INFO(logger_, "=================== VIO COMPENSATOR STATISTICS ===================");
-        RCLCPP_INFO(logger_, "  - Total Scans Evaluated      : %lu", total);
-        RCLCPP_INFO(logger_, "  - VIO Alignment Successes    : %lu (%.2f %%)", success, ratio);
-        RCLCPP_INFO(logger_, "  - Fallback to Static/Cache   : %lu (%.2f %%)", fallback, 100.0 - ratio);
-        RCLCPP_INFO(logger_, "  - Mean Linear Compensation   : %.4f m", tf_manager_->getAvgLinearComp());
-        RCLCPP_INFO(logger_, "  - Max Linear Compensation    : %.4f m", tf_manager_->getMaxLinearComp());
-        RCLCPP_INFO(logger_, "  - Mean Angular Compensation  : %.4f deg", tf_manager_->getAvgAngularComp());
-        RCLCPP_INFO(logger_, "  - Mean Estimated VIO Delay   : %.2f ms", tf_manager_->getAvgVioLatencyMs());
+        RCLCPP_INFO(logger_, "  - VIO Alignment Successes    : %lu / %lu (%.2f %%)", success, total, ratio);
         RCLCPP_INFO(logger_, "==================================================================");
     }
 }
@@ -104,7 +98,8 @@ bool FusionPipeline::process(
     bool& out_render_ok,
     sensor_msgs::msg::Image::ConstSharedPtr& out_raw_img_msg,
     double& out_elapsed_ms,
-    double& out_fused_percentage) {
+    double& out_fused_percentage,
+    int& out_cones_in_fov) {
 
     auto start_time = std::chrono::high_resolution_clock::now();
     out_final_detections.clear();
@@ -248,6 +243,8 @@ bool FusionPipeline::process(
         w_frame,
         h_frame,
         config_.max_depth,
+        config_.camera_depth_clustering_tol,
+        config_.camera_depth_coherence_tol,
         z_buffer,
         out_camera_only_detections,
         cam_cone_counts
@@ -296,6 +293,7 @@ bool FusionPipeline::process(
         fused_percentage, out_elapsed_ms, cones_in_fov);
 
     out_fused_percentage = fused_percentage;
+    out_cones_in_fov = cones_in_fov;
     return true;
 }
 
