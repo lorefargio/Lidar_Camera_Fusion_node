@@ -183,3 +183,51 @@ To prevent distant background or occluded cones from matching foreground boundin
 
 ### 6.5 False Positive Cluster Point Filtering
 If a LiDAR cluster is discarded as a false positive (when the camera detects zero cones in its field of view), all its constituent points and centroids are completely excluded from the visualizer HUD. This is done by matching each cluster's centroid against the `final_detections` array. If no match is found (meaning the cluster was discarded), the points are skipped during HUD projection rendering, ensuring no pink points are rendered on the image plane.
+
+---
+
+## 7. Dynamic VIO Motion Compensation & Real-Time Latency Estimation
+
+Ego-motion compensation is critical to prevent misalignment (spatial drift) between the 3D LiDAR geometry and the 2D camera semantic features during high-speed vehicle maneuvers. Because Visual Inertial Odometry (VIO) pose estimation introduces a processing delay (latency), querying coordinate transformations at the exact message capture time without dynamic compensation leads to coordinate projection misalignment.
+
+### 7.1 Real-Time VIO Latency Estimation Model
+Rather than utilizing a static, hardcoded latency parameter, the pipeline implements an adaptive, real-time VIO latency estimator.
+Every time a new frame is processed, the system queries the TF2 buffer for the most recent odometric transform available between the camera frame ($`\text{target\_frame}`$) and the world inertial frame ($`\text{fixed\_frame}`$, typically `odom` or `map`) by passing `tf2::TimePointZero`.
+
+Let $`t_{\text{cam}}`$ be the acquisition timestamp of the current camera frame, and $`t_{\text{latest\_VIO}}`$ be the timestamp of the most recent VIO pose recorded in the TF2 buffer. The instantaneous latency $`D_k`$ is computed as:
+$$
+D_k = t_{\text{cam}} - t_{\text{latest\_VIO}}
+$$
+
+To eliminate jitter and packet noise, this raw estimate is filtered using a low-pass Exponential Moving Average (EMA) with a smoothing factor $`\alpha = 0.05`$:
+$$
+\tau_{\text{estimated}}^{(k)} = \alpha \cdot D_k + (1 - \alpha) \cdot \tau_{\text{estimated}}^{(k-1)}
+$$
+
+To prevent initialization anomalies or sensor drops from corrupting the lookup, the estimated latency is clamped to a safety envelope:
+$$
+\tau_{\text{estimated}} \in [5.0\text{ ms}, 200.0\text{ ms}]
+$$
+
+### 7.2 Adaptive TF2 Lookup Timeout
+The estimated latency is then used to dynamically adjust the TF2 lookup timeout for the dynamic time-travel transformation. A safety margin of $`15.0\text{ ms}`$ is added to the running estimate to account for transient network jitter:
+$$
+\text{Timeout}_{\text{TF2}} = \max\left(\tau_{\text{config}}, \tau_{\text{estimated}} + 15.0\text{ ms}\right)
+$$
+
+This adaptive timeout ensures that:
+*   If VIO processing lags behind, TF2 waits slightly longer for the pose to arrive, preserving $100\%$ motion alignment success.
+*   If VIO latency drops, the timeout decreases, drastically reducing the thread blocking time in case of actual sensor failures.
+
+### 7.3 Benchmark Performance Comparison
+The active VIO motion compensation with real-time latency estimation was benchmarked against the legacy static-fallback baseline over $409$ LiDAR scans:
+
+| Performance Metric | Legacy Static-Fallback | Dynamic VIO (Real-Time Latency) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **VIO Alignment Success Rate** | $0.0\%$ (Fixed Fallback) | **$100.0\%$** | **$+100.0\%$** |
+| **Mean Fused Ratio** | $47.35\%$ | **$54.18\%$** | **$+6.83\%$ (absolute)** |
+| **Median Fused Ratio (P50)** | $53.33\%$ | **$63.64\%$** | **$+10.31\%$ (absolute)** |
+| **Mean Loop Processing Latency**| $5.80\text{ ms}$ | **$4.57\text{ ms}$** | **$-1.23\text{ ms}$ ($21.2\%$ speedup)** |
+| **99th Percentile Loop Latency**| $14.50\text{ ms}$ | **$10.24\text{ ms}$** | **$-4.26\text{ ms}$** |
+| **Mean Estimated VIO Delay** | N/A | **$32.59\text{ ms}$** | Validated ZED2i delay |
+

@@ -151,11 +151,37 @@ Eigen::Matrix4d TransformManager::lookupTransformDynamic(
     const std::string& source_frame,
     const rclcpp::Time& target_time,
     const rclcpp::Time& source_time,
+    double timeout_ms,
     const rclcpp::Logger& logger) {
     
     // We try to perform an advanced time-travel lookup to compensate for ego-motion during the latency window.
     // The fixed frame is typically "odom" or "map" (which represents a stable coordinate system in the world).
-    std::vector<std::string> fixed_frames = {"odom", "map", "world", "base_link"};
+    // Note: We exclude "base_link" as a fixed frame here, because base_link moves with the vehicle
+    // and using it as a fixed frame in time-travel would silently disable VIO motion compensation.
+    std::vector<std::string> fixed_frames = {"odom", "map", "world"};
+
+    // 1. Estimate VIO delay in real-time by querying the latest TF pose available for the fixed frame
+    for (const auto& fixed_frame : fixed_frames) {
+        try {
+            geometry_msgs::msg::TransformStamped latest_tf = tf_buffer_->lookupTransform(
+                target_frame, fixed_frame, tf2::TimePointZero
+            );
+            double t_latest = latest_tf.header.stamp.sec + latest_tf.header.stamp.nanosec * 1e-9;
+            double t_cam = target_time.seconds();
+            double latency_ms = (t_cam - t_latest) * 1000.0;
+            if (latency_ms > 0.0 && latency_ms < 500.0) {
+                // Exponential Moving Average filter (alpha = 0.05) for smooth tracking
+                estimated_vio_latency_ms_ = 0.05 * latency_ms + 0.95 * estimated_vio_latency_ms_;
+                estimated_vio_latency_ms_ = std::max(5.0, std::min(200.0, estimated_vio_latency_ms_));
+            }
+            break; // Found the active fixed frame, no need to check others
+        } catch (const tf2::TransformException&) {
+            // Keep trying other fixed frames
+        }
+    }
+
+    // 2. Perform the time-travel lookup using the dynamically calculated VIO delay (+15ms safety margin)
+    double current_timeout_ms = std::max(timeout_ms, estimated_vio_latency_ms_ + 15.0);
     
     for (const auto& fixed_frame : fixed_frames) {
         try {
@@ -163,18 +189,43 @@ Eigen::Matrix4d TransformManager::lookupTransformDynamic(
                 target_frame, target_time,
                 source_frame, source_time,
                 fixed_frame,
-                tf2::durationFromSec(0.0)
+                tf2::durationFromSec(current_timeout_ms / 1000.0)
             );
             
             // Cache the last successful dynamic transform
             last_dynamic_tf_ = tf2::transformToEigen(tf_msg.transform).matrix();
             has_dynamic_tf_ = true;
+
+            // Calculate relative motion compensation magnitude compared to static extrinsics
+            Eigen::Matrix4d T_rel = T_lidar_to_camera_opt_.inverse() * last_dynamic_tf_;
+            double lin_diff = T_rel.block<3, 1>(0, 3).norm();
+            Eigen::AngleAxisd aa(T_rel.block<3, 3>(0, 0));
+            double ang_diff_deg = std::abs(aa.angle() * 180.0 / M_PI);
+
+            last_lookup_success_ = true;
+            last_linear_comp_ = lin_diff;
+            last_angular_comp_ = ang_diff_deg;
+
+            dynamic_lookup_success_count_++;
+            total_linear_compensation_ += lin_diff;
+            if (lin_diff > max_linear_compensation_) {
+                max_linear_compensation_ = lin_diff;
+            }
+            total_angular_compensation_ += ang_diff_deg;
+            total_vio_latency_ += estimated_vio_latency_ms_;
+
             return last_dynamic_tf_;
         } catch (const tf2::TransformException& ex) {
             // Keep trying other fixed frames
         }
     }
     
+    // Fallback path: dynamic lookup failed
+    last_lookup_success_ = false;
+    last_linear_comp_ = 0.0;
+    last_angular_comp_ = 0.0;
+    dynamic_lookup_fallback_count_++;
+
     // Fallback 1: Try standard (non-time-travel) lookup at target_time
     try {
         geometry_msgs::msg::TransformStamped tf_msg = tf_buffer_->lookupTransform(

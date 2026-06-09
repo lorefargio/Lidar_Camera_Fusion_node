@@ -60,13 +60,37 @@ public:
      * @brief Computes the dynamic transform from source (LiDAR) at source_time to target (camera optical) at target_time.
      *        Compensates for ego-motion by performing time-travel lookup relative to a fixed frame.
      */
+    /**
+     * @brief Computes the dynamic transform from source (LiDAR) at source_time to target (camera optical) at target_time.
+     *        Compensates for ego-motion by performing time-travel lookup relative to a fixed frame.
+     */
     Eigen::Matrix4d lookupTransformDynamic(
         const std::string& target_frame,
         const std::string& source_frame,
         const rclcpp::Time& target_time,
         const rclcpp::Time& source_time,
+        double timeout_ms,
         const rclcpp::Logger& logger
     );
+
+    // VIO diagnostics interface
+    bool getLastLookupSuccess() const { return last_lookup_success_; }
+    double getLastLinearComp() const { return last_linear_comp_; }
+    double getLastAngularComp() const { return last_angular_comp_; }
+    double getEstimatedVioLatencyMs() const { return estimated_vio_latency_ms_; }
+
+    uint64_t getSuccessCount() const { return dynamic_lookup_success_count_; }
+    uint64_t getFallbackCount() const { return dynamic_lookup_fallback_count_; }
+    double getAvgLinearComp() const {
+        return (dynamic_lookup_success_count_ > 0) ? (total_linear_compensation_ / dynamic_lookup_success_count_) : 0.0;
+    }
+    double getMaxLinearComp() const { return max_linear_compensation_; }
+    double getAvgAngularComp() const {
+        return (dynamic_lookup_success_count_ > 0) ? (total_angular_compensation_ / dynamic_lookup_success_count_) : 0.0;
+    }
+    double getAvgVioLatencyMs() const {
+        return (dynamic_lookup_success_count_ > 0) ? (total_vio_latency_ / dynamic_lookup_success_count_) : 0.0;
+    }
 
 private:
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -79,6 +103,18 @@ private:
 
     Eigen::Matrix4d last_dynamic_tf_;
     bool has_dynamic_tf_{false};
+
+    bool last_lookup_success_{false};
+    double last_linear_comp_{0.0};
+    double last_angular_comp_{0.0};
+
+    uint64_t dynamic_lookup_success_count_{0};
+    uint64_t dynamic_lookup_fallback_count_{0};
+    double total_linear_compensation_{0.0};
+    double max_linear_compensation_{0.0};
+    double total_angular_compensation_{0.0};
+    double estimated_vio_latency_ms_{33.0};
+    double total_vio_latency_{0.0};
 };
 
 } // namespace fs_fusion

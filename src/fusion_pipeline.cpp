@@ -74,6 +74,23 @@ void FusionPipeline::shutdown() {
     if (visualizer_hud_) {
         visualizer_hud_->shutdown();
     }
+
+    if (tf_manager_) {
+        uint64_t success = tf_manager_->getSuccessCount();
+        uint64_t fallback = tf_manager_->getFallbackCount();
+        uint64_t total = success + fallback;
+        double ratio = (total > 0) ? (static_cast<double>(success) / total * 100.0) : 0.0;
+        
+        RCLCPP_INFO(logger_, "=================== VIO COMPENSATOR STATISTICS ===================");
+        RCLCPP_INFO(logger_, "  - Total Scans Evaluated      : %lu", total);
+        RCLCPP_INFO(logger_, "  - VIO Alignment Successes    : %lu (%.2f %%)", success, ratio);
+        RCLCPP_INFO(logger_, "  - Fallback to Static/Cache   : %lu (%.2f %%)", fallback, 100.0 - ratio);
+        RCLCPP_INFO(logger_, "  - Mean Linear Compensation   : %.4f m", tf_manager_->getAvgLinearComp());
+        RCLCPP_INFO(logger_, "  - Max Linear Compensation    : %.4f m", tf_manager_->getMaxLinearComp());
+        RCLCPP_INFO(logger_, "  - Mean Angular Compensation  : %.4f deg", tf_manager_->getAvgAngularComp());
+        RCLCPP_INFO(logger_, "  - Mean Estimated VIO Delay   : %.2f ms", tf_manager_->getAvgVioLatencyMs());
+        RCLCPP_INFO(logger_, "==================================================================");
+    }
 }
 
 bool FusionPipeline::process(
@@ -98,7 +115,6 @@ bool FusionPipeline::process(
     const bool do_render = config_.write_video || out_debug_frame.cols > 0;
 
     uint64_t t_lidar_ns = lidar_msg->header.stamp.sec * 1000000000ULL + lidar_msg->header.stamp.nanosec;
-    uint64_t t_cam_ns   = camera_msg->header.stamp.sec * 1000000000ULL + camera_msg->header.stamp.nanosec;
 
     int64_t timeshift_ns_val = static_cast<int64_t>(config_.timeshift_ms * 1e6);
     uint64_t t_lidar_aligned = static_cast<uint64_t>(static_cast<int64_t>(t_lidar_ns) + timeshift_ns_val);
@@ -129,14 +145,12 @@ bool FusionPipeline::process(
     std::string lidar_frame = lidar_msg->header.frame_id;
     if (lidar_frame.empty()) lidar_frame = "hesai_40";
 
-    int64_t vio_latency_ns = static_cast<int64_t>(config_.vio_latency_ms * 1e6);
-    rclcpp::Time camera_time_compensated(static_cast<int64_t>(t_cam_ns + vio_latency_ns));
-
     Eigen::Matrix4d T_lidar_to_camera_opt = tf_manager_->lookupTransformDynamic(
         camera_frame,
         lidar_frame,
-        camera_time_compensated,
+        camera_msg->header.stamp,
         lidar_msg->header.stamp,
+        config_.vio_latency_ms,
         logger_
     );
 
@@ -250,7 +264,11 @@ bool FusionPipeline::process(
             T_lidar_to_camera_opt,
             P_rect,
             Eigen::Vector3d::Zero(),
-            z_buffer
+            z_buffer,
+            tf_manager_->getLastLookupSuccess(),
+            tf_manager_->getLastLinearComp(),
+            tf_manager_->getLastAngularComp(),
+            tf_manager_->getEstimatedVioLatencyMs()
         );
     }
 
