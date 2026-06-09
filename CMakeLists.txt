@@ -32,6 +32,7 @@ find_package(OpenMP QUIET)
 # Create Shared Library for ROS 2 Component
 add_library(lidar_camera_fusion_component SHARED
   src/lidar_camera_fusion_node.cpp
+  src/fusion_pipeline.cpp
   src/clock_aligner.cpp
   src/data_cache.cpp
   src/transform_manager.cpp

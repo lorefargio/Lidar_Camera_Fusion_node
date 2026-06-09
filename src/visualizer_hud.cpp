@@ -1,5 +1,6 @@
 #include "visualizer_hud.hpp"
 #include <map>
+#include <set>
 #include <pcl/common/centroid.h>
 #include <pcl/common/impl/centroid.hpp>
 
@@ -205,6 +206,7 @@ void VisualizerHUD::renderHUD(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_scan,
     const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_cones,
     const std::vector<ConeDetection>& final_detections,
+    const std::vector<ConeDetection>& camera_only_detections,
     const Eigen::Matrix4d& T_lidar_to_camera_opt,
     const Eigen::Matrix<double, 3, 4>& P_rect,
     const Eigen::Vector3d& imu_accel,
@@ -267,11 +269,51 @@ void VisualizerHUD::renderHUD(
         }
     }
 
+    // Group deskewed_cones by cone_id (intensity) to check validity against final_detections
+    std::set<int> valid_cone_ids;
+    {
+        std::map<int, std::vector<int>> cluster_map;
+        int n_pts = static_cast<int>(deskewed_cones->points.size());
+        for (int i = 0; i < n_pts; ++i) {
+            int cone_id = static_cast<int>(std::round(deskewed_cones->points[i].intensity));
+            if (cone_id > 0) {
+                cluster_map[cone_id].push_back(i);
+            }
+        }
+
+        for (const auto& [cone_id, indices] : cluster_map) {
+            if (indices.size() < 3) continue;
+
+            pcl::PointIndices pcl_indices;
+            pcl_indices.indices = indices;
+            Eigen::Vector4f centroid;
+            pcl::compute3DCentroid(*deskewed_cones, pcl_indices, centroid);
+
+            bool matched = false;
+            for (const auto& det : final_detections) {
+                double dx = det.x - centroid[0];
+                double dy = det.y - centroid[1];
+                double dz = det.z - centroid[2];
+                if (dx*dx + dy*dy + dz*dz < 0.05 * 0.05) {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (matched) {
+                valid_cone_ids.insert(cone_id);
+            }
+        }
+    }
+
     // 2. Draw deskewed cone centroids projected on image
     int n_cones = static_cast<int>(deskewed_cones->points.size());
     for (int i = 0; i < n_cones; ++i) {
         const auto& p = deskewed_cones->points[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+
+        int cone_id = static_cast<int>(std::round(p.intensity));
+        if (cone_id > 0 && !valid_cone_ids.count(cone_id)) continue;
 
         Eigen::Vector4d p_l(p.x, p.y, p.z, 1.0);
         Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_l;
@@ -312,7 +354,7 @@ void VisualizerHUD::renderHUD(
             if (u >= 0 && u < w_frame && v >= 0 && v < h_frame) {
                 cv::Scalar color_det = class_colors.count(det.class_id)
                     ? class_colors.at(det.class_id)
-                    : cv::Scalar(0, 255, 0);
+                    : cv::Scalar(128, 128, 128); // Grey for class_id = 0 (unclassified)
                 cv::circle(debug_frame, cv::Point(u, v), 6, color_det, -1, cv::LINE_AA);
                 cv::circle(debug_frame, cv::Point(u, v), 6, cv::Scalar(255, 255, 255), 1, cv::LINE_AA); // nice white outline
             }
@@ -324,33 +366,6 @@ void VisualizerHUD::renderHUD(
     cv::threshold(mask_canvas, binary_mask, 0, 255, cv::THRESH_BINARY);
     cv::Mat labels, stats, centroids_cc;
     int num_labels = cv::connectedComponentsWithStats(binary_mask, labels, stats, centroids_cc);
-
-    // Compute centroids of all LiDAR-detected cones dynamically using point intensities
-    struct LidarCone {
-        Eigen::Vector3d centroid;
-        int id;
-    };
-    std::vector<LidarCone> all_lidar_cones;
-    {
-        std::map<int, std::vector<int>> cluster_map;
-        int n_pts = static_cast<int>(deskewed_cones->points.size());
-        for (int i = 0; i < n_pts; ++i) {
-            int cone_id = static_cast<int>(std::round(deskewed_cones->points[i].intensity));
-            if (cone_id > 0) {
-                cluster_map[cone_id].push_back(i);
-            }
-        }
-        for (auto const& [cone_id, indices] : cluster_map) {
-            if (indices.size() >= 3) {
-                Eigen::Vector4f centroid_f;
-                pcl::compute3DCentroid(*deskewed_cones, indices, centroid_f);
-                LidarCone lc;
-                lc.centroid = Eigen::Vector3d(centroid_f[0], centroid_f[1], centroid_f[2]);
-                lc.id = cone_id;
-                all_lidar_cones.push_back(lc);
-            }
-        }
-    }
 
     for (int label = 1; label < num_labels; ++label) {
         int area = stats.at<int>(label, cv::CC_STAT_AREA);
@@ -366,43 +381,59 @@ void VisualizerHUD::renderHUD(
         w_box = std::min(w_box, w_frame - x_box);
         h_box = std::min(h_box, h_frame - y_box);
 
-        // Robust matching of 3D fused cone projections to this camera bounding box
+        // Robust matching of 3D fused cone projections to this camera mask label
         int fused_idx = -1;
-        double min_dist = 999999.0;
-        double cx_box = x_box + w_box / 2.0;
-        double cy_box = y_box + h_box / 2.0;
+        double min_depth = 999999.0;
 
         for (size_t idx = 0; idx < final_detections.size(); ++idx) {
             const auto& fused = final_detections[idx];
+            if (fused.class_id == 0) continue; 
+
             Eigen::Vector4d p_l(fused.x, fused.y, fused.z, 1.0);
             Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_l;
-            if (p_cam[2] < 0.1) continue;
+            double depth = p_cam[2];
+            if (depth < 0.1) continue;
 
             Eigen::Vector3d p_2d = P_rect * p_cam;
             int u = static_cast<int>(p_2d[0] / p_2d[2]);
             int v = static_cast<int>(p_2d[1] / p_2d[2]);
 
-            // Bounding box intersection check with a small 5px tolerance
-            if (u >= x_box - 5 && u < x_box + w_box + 5 && v >= y_box - 5 && v < y_box + h_box + 5) {
-                double dx = u - cx_box;
-                double dy = v - cy_box;
-                double dist = dx * dx + dy * dy;
-                if (dist < min_dist) {
-                    min_dist = dist;
+            int u_mask = static_cast<int>(u * scale_x);
+            int v_mask = static_cast<int>(v * scale_y);
+
+            bool matched = false;
+            // Neighborhood search in a 5x5 window on mask coordinates
+            for (int dy = -2; dy <= 2 && !matched; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int ny = v_mask + dy;
+                    int nx = u_mask + dx;
+                    if (nx >= 0 && nx < mask_canvas.cols && ny >= 0 && ny < mask_canvas.rows) {
+                        if (labels.at<int>(ny, nx) == label) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (matched) {
+                if (depth < min_depth) {
+                    min_depth = depth;
                     fused_idx = static_cast<int>(idx);
                 }
             }
         }
 
-        // If no fused cone matched, check if ANY LiDAR-detected cone falls inside this component
-        int matched_lidar_cone_idx = -1;
+        // Match against precomputed camera-only detections
+        int cam_only_idx = -1;
         if (fused_idx < 0) {
-            double min_lidar_dist = 999999.0;
-            for (size_t idx = 0; idx < all_lidar_cones.size(); ++idx) {
-                const auto& lc = all_lidar_cones[idx];
-                Eigen::Vector4d p_l(lc.centroid.x(), lc.centroid.y(), lc.centroid.z(), 1.0);
+            double min_depth_cam = 999999.0;
+            for (size_t idx = 0; idx < camera_only_detections.size(); ++idx) {
+                const auto& cam_cone = camera_only_detections[idx];
+                Eigen::Vector4d p_l(cam_cone.x, cam_cone.y, cam_cone.z, 1.0);
                 Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_l;
-                if (p_cam[2] < 0.1) continue;
+                double depth = p_cam[2];
+                if (depth < 0.1) continue;
 
                 Eigen::Vector3d p_2d = P_rect * p_cam;
                 int u = static_cast<int>(p_2d[0] / p_2d[2]);
@@ -411,16 +442,24 @@ void VisualizerHUD::renderHUD(
                 int u_mask = static_cast<int>(u * scale_x);
                 int v_mask = static_cast<int>(v * scale_y);
 
-                if (u_mask >= 0 && u_mask < mask_canvas.cols &&
-                    v_mask >= 0 && v_mask < mask_canvas.rows) {
-                    if (labels.at<int>(v_mask, u_mask) == label) {
-                        double dx = u - cx_box;
-                        double dy = v - cy_box;
-                        double dist = dx * dx + dy * dy;
-                        if (dist < min_lidar_dist) {
-                            min_lidar_dist = dist;
-                            matched_lidar_cone_idx = static_cast<int>(idx);
+                bool matched = false;
+                for (int dy = -2; dy <= 2 && !matched; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        int ny = v_mask + dy;
+                        int nx = u_mask + dx;
+                        if (nx >= 0 && nx < mask_canvas.cols && ny >= 0 && ny < mask_canvas.rows) {
+                            if (labels.at<int>(ny, nx) == label) {
+                                matched = true;
+                                break;
+                            }
                         }
+                    }
+                }
+
+                if (matched) {
+                    if (depth < min_depth_cam) {
+                        min_depth_cam = depth;
+                        cam_only_idx = static_cast<int>(idx);
                     }
                 }
             }
@@ -428,74 +467,21 @@ void VisualizerHUD::renderHUD(
 
         double depth_val = 0.0;
         uint8_t class_val = 0;
+        std::string txt_val;
 
         if (fused_idx >= 0) {
-            // Fused cone! Use fused classification (including Big Orange!) and physical 3D distance
             const auto& det = final_detections[fused_idx];
             class_val = det.class_id;
             depth_val = std::sqrt(det.x * det.x + det.y * det.y + det.z * det.z);
-        } else if (matched_lidar_cone_idx >= 0) {
-            // LiDAR cone matched with camera mask! Use LiDAR distance directly and skip obstacles search
-            const auto& lc = all_lidar_cones[matched_lidar_cone_idx];
-            depth_val = lc.centroid.norm();
-            
-            // Resolve camera classification for this component
-            int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
-            int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
-            if (cx_m >= 0 && cx_m < mask_canvas.cols &&
-                cy_m >= 0 && cy_m < mask_canvas.rows) {
-                class_val = mask_canvas.at<uint8_t>(cy_m, cx_m);
-            }
-            if (class_val == 0) {
-                std::vector<uint8_t> vals;
-                vals.reserve(area);
-                for (int v = 0; v < mask_canvas.rows; ++v)
-                    for (int u = 0; u < mask_canvas.cols; ++u)
-                        if (labels.at<int>(v, u) == label)
-                            vals.push_back(mask_canvas.at<uint8_t>(v, u));
-                if (!vals.empty()) {
-                    std::sort(vals.begin(), vals.end());
-                    class_val = vals[vals.size() / 2];
-                }
-            }
+            txt_val = cv::format("%.2fm [F]", depth_val);
+        } else if (cam_only_idx >= 0) {
+            const auto& det = camera_only_detections[cam_only_idx];
+            class_val = det.class_id;
+            depth_val = std::sqrt(det.x * det.x + det.y * det.y + det.z * det.z);
+            txt_val = cv::format("%.2fm [CAM]", depth_val);
         } else {
-            // Camera-only cone! Use median depth from depth buffer PCL lookup
-            std::vector<float> depths;
-            depths.reserve(area);
-            for (int v = 0; v < mask_canvas.rows; ++v) {
-                for (int u = 0; u < mask_canvas.cols; ++u) {
-                    if (labels.at<int>(v, u) != label) continue;
-                    int uf = static_cast<int>(u / scale_x);
-                    int vf = static_cast<int>(v / scale_y);
-                    if (uf >= 0 && uf < w_frame && vf >= 0 && vf < h_frame) {
-                        float z = z_buffer.at<float>(vf, uf);
-                        if (std::isfinite(z)) depths.push_back(z);
-                    }
-                }
-            }
-            if (depths.empty()) continue;
-
-            std::sort(depths.begin(), depths.end());
-            depth_val = depths[depths.size() / 2];
-
-            int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
-            int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
-            if (cx_m >= 0 && cx_m < mask_canvas.cols &&
-                cy_m >= 0 && cy_m < mask_canvas.rows) {
-                class_val = mask_canvas.at<uint8_t>(cy_m, cx_m);
-            }
-            if (class_val == 0) {
-                std::vector<uint8_t> vals;
-                vals.reserve(area);
-                for (int v = 0; v < mask_canvas.rows; ++v)
-                    for (int u = 0; u < mask_canvas.cols; ++u)
-                        if (labels.at<int>(v, u) == label)
-                            vals.push_back(mask_canvas.at<uint8_t>(v, u));
-                if (!vals.empty()) {
-                    std::sort(vals.begin(), vals.end());
-                    class_val = vals[vals.size() / 2];
-                }
-            }
+            // No node detection matches this camera connected component. Skip drawing!
+            continue;
         }
 
         cv::Scalar box_color = class_colors.count(class_val)
@@ -506,12 +492,6 @@ void VisualizerHUD::renderHUD(
                       cv::Point(x_box, y_box),
                       cv::Point(x_box + w_box, y_box + h_box),
                       box_color, 2, cv::LINE_AA);
-        std::string txt_val;
-        if (fused_idx >= 0 || matched_lidar_cone_idx >= 0) {
-            txt_val = cv::format("%.2fm [F]", depth_val);
-        } else {
-            txt_val = cv::format("%.2fm [CAM]", depth_val);
-        }
 
         int base_line = 0;
         cv::Size txt_sz = cv::getTextSize(txt_val, cv::FONT_HERSHEY_SIMPLEX, 0.4, 1, &base_line);

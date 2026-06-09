@@ -83,6 +83,7 @@ public:
         const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_scan,
         const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_cones,
         const std::vector<ConeDetection>& final_detections,
+        const std::vector<ConeDetection>& camera_only_detections,
         const Eigen::Matrix4d& T_lidar_to_camera_opt,
         const Eigen::Matrix<double, 3, 4>& P_rect,
         const Eigen::Vector3d& imu_accel,

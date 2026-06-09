@@ -56,11 +56,7 @@ Lidar_Camera_Fusion_node/
 │   ├── fusion_full_system.launch.py # Launch fusion + camera + LiDAR nodes
 │   └── fusion_launch.py        # Backward compatible launch wrapper
 └── docs/                       # Comprehensive academic thesis sheets
-    ├── 1_components_ipc.md     # Software architecture & pointer passing
-    ├── 2_temporal_sync.md      # Multi-sensor clock alignment & caching
-    ├── 3_kinematics_deskewing.md # High-speed motion distortion compensation
-    ├── 4_consensus_voting.md   # LiDAR-Camera voting & Big Orange promozione
-    └── 5_rendering_hud.md      # OpenCV HUD overlays & background thread writing
+    └── fusion_pipeline.md      # Consolidated sensory fusion pipeline spec
 ```
 
 ---

@@ -5,18 +5,13 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
-#include <sensor_msgs/msg/imu.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
-#include <cv_bridge/cv_bridge.h>
-#include <pcl/common/centroid.h>
+#include <Eigen/Dense>
 
 #include "types.hpp"
-#include "clock_aligner.hpp"
-#include "data_cache.hpp"
-#include "transform_manager.hpp"
-#include "fusion_engine.hpp"
-#include "visualizer_hud.hpp"
+#include "pipeline_config.hpp"
+#include "fusion_pipeline.hpp"
 
 #include <mutex>
 #include <vector>
@@ -27,8 +22,8 @@ namespace fs_fusion {
 
 /**
  * @class LidarCameraFusionNode
- * @brief Orchestrator node that subscribes to raw sensor feeds, synchronizes them,
- *        delegates math/physics/visuals, and publishes the fused cone array.
+ * @brief ROS 2 wrapper orchestrator node that declares parameters, manages subscriptions,
+ *        delegates execution to the FusionPipeline facade, and publishes outputs.
  */
 class LidarCameraFusionNode : public rclcpp::Node {
 public:
@@ -36,7 +31,7 @@ public:
     virtual ~LidarCameraFusionNode();
 
 private:
-    // ROS 2 Subscribers (async cache-lookup architecture)
+    // ROS 2 Subscribers
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr camera_sub_;
     rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr detection_sub_;
@@ -50,42 +45,24 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_pub_;
 
-    // Modularized Subcomponents
-    std::unique_ptr<ClockAligner> clock_aligner_;
-    std::unique_ptr<DataCache> data_cache_;
-    std::unique_ptr<TransformManager> tf_manager_;
-    std::unique_ptr<FusionEngine> fusion_engine_;
-    std::unique_ptr<VisualizerHUD> visualizer_hud_;
+    // Configuration and Pipeline Facade
+    PipelineConfig config_;
+    std::unique_ptr<FusionPipeline> pipeline_;
 
-    // Calibration & Recitification Matrices
+    // Calibration & Rectification Matrices
     Eigen::Matrix<double, 3, 4> P_rect_;
     bool camera_info_received_{false};
     int camera_width_{1280};
     int camera_height_{720};
 
-    // Parameters & Core Fine-Tuning Variables
-    double roll_adj_{0.0};
-    double pitch_adj_{0.0};
-    double yaw_adj_{0.0};
-    double timeshift_ms_{0.0};
-    double vio_latency_ms_{33.0};
-    double max_depth_{20.0};
-    int point_size_{1};
-    bool write_video_{false};
-    std::string video_output_path_{"fused_deskewed_hud.mp4"};
-    bool use_deskewing_{true}; // Replaced legacy visualization_mode string
-    bool fallback_static_tf_{true};
-    double video_fps_{25.0};
-
     // Deduplication & Timeline Variables
     uint64_t last_lidar_cone_ts_{0};
     uint64_t last_matched_raw_img_ts_{0};
-    uint64_t video_first_lidar_ts_ns_{0};
-    int video_ts_sample_count_{0};
     sensor_msgs::msg::PointCloud2::ConstSharedPtr pending_obstacles_msg_{nullptr};
 
-    // Rolling latency profiling history
+    // Rolling latency and FOV fused ratio profiling history
     std::vector<double> latency_history_;
+    std::vector<double> fov_fused_ratio_history_;
 
     // Message counters for final statistics report
     size_t count_obstacles_received_{0};

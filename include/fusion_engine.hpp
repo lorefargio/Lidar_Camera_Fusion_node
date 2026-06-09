@@ -39,17 +39,40 @@ public:
         const rclcpp::Logger& logger);
 
     /**
+     * @brief Performs uniqueness & overlap validation, classification, and handles 3D position preservation.
+     */
+    void fuseClusters(
+        const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_cones,
+        const std::vector<pcl::PointIndices>& cluster_indices,
+        const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
+        const cv::Mat& labels,
+        const cv::Mat& stats,
+        const cv::Mat& centroids_cc,
+        int num_labels,
+        const Eigen::Matrix4d& T_lidar_to_camera_opt,
+        const Eigen::Matrix<double, 3, 4>& P_rect,
+        int camera_width, int camera_height,
+        const rclcpp::Logger& logger,
+        std::vector<ConeDetection>& out_final_detections,
+        std::vector<bool>& out_label_has_lidar,
+        int& out_fov_cones_count);
+
+    /**
      * @brief Computes estimated depth for camera-only cones via connected components.
      *        Ignores connected components corresponding to successfully fused cones.
      */
     void estimateCameraOnlyConeDepths(
-        const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
+        const cv::Mat& mask_canvas,
+        const cv::Mat& labels,
+        const cv::Mat& stats,
+        const cv::Mat& centroids_cc,
+        int num_labels,
+        const std::vector<bool>& label_has_lidar,
         const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_scan,
         const Eigen::Matrix4d& T_lidar_to_camera_opt,
         const Eigen::Matrix<double, 3, 4>& P_rect,
         int camera_width, int camera_height,
         double max_depth,
-        const std::vector<ConeDetection>& fused_cones,
         cv::Mat& z_buffer_out,
         std::vector<ConeDetection>& out_camera_only_cones,
         std::map<uint8_t, int>& out_cone_counts);
