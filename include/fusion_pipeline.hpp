@@ -11,7 +11,6 @@
 
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <vision_msgs/msg/detection2_d_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Dense>
 
@@ -40,12 +39,10 @@ public:
     // Cache Delegation Interfaces
     void addRawImage(uint64_t ts, const sensor_msgs::msg::Image::ConstSharedPtr& msg);
     void addCameraMask(uint64_t ts, const sensor_msgs::msg::Image::ConstSharedPtr& msg);
-    void addDetection(uint64_t ts, const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg);
     void addConePoints(uint64_t ts, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
 
     sensor_msgs::msg::PointCloud2::ConstSharedPtr matchConePoints(uint64_t ts);
     sensor_msgs::msg::Image::ConstSharedPtr matchCameraMask(uint64_t ts, int64_t tolerance);
-    vision_msgs::msg::Detection2DArray::ConstSharedPtr matchDetection(uint64_t ts, int64_t tolerance);
 
     // Extrinsics TF Delegation Interfaces
     void injectStaticTFs(const rclcpp::Time& time);
@@ -58,7 +55,6 @@ public:
     bool process(
         const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
         const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-        const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
         const Eigen::Matrix<double, 3, 4>& P_rect,
         std::vector<ConeDetection>& out_final_detections,
         std::vector<ConeDetection>& out_camera_only_detections,

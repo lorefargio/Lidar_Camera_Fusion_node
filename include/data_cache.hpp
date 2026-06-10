@@ -3,7 +3,6 @@
 
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <vision_msgs/msg/detection2_d_array.hpp>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -35,19 +34,9 @@ public:
     void addCameraMask(uint64_t ts, sensor_msgs::msg::Image::ConstSharedPtr msg);
 
     /**
-     * @brief Adds YOLO 2D bounding box detections.
-     */
-    void addDetection(uint64_t ts, vision_msgs::msg::Detection2DArray::ConstSharedPtr msg);
-
-    /**
      * @brief Matches nearest camera mask within maximum search window.
      */
     sensor_msgs::msg::Image::ConstSharedPtr matchCameraMask(uint64_t t_lidar_aligned, int64_t max_window_ns = 110000000LL);
-
-    /**
-     * @brief Matches nearest YOLO detection array within maximum search window.
-     */
-    vision_msgs::msg::Detection2DArray::ConstSharedPtr matchDetection(uint64_t t_lidar_aligned, int64_t max_window_ns = 110000000LL);
 
     /**
      * @brief Matches nearest raw camera frame within maximum search window.
@@ -64,7 +53,6 @@ private:
     std::map<uint64_t, sensor_msgs::msg::Image::ConstSharedPtr> raw_image_cache_;
     std::map<uint64_t, sensor_msgs::msg::PointCloud2::ConstSharedPtr> cone_points_cache_;
     std::map<uint64_t, sensor_msgs::msg::Image::ConstSharedPtr> camera_mask_cache_;
-    std::map<uint64_t, vision_msgs::msg::Detection2DArray::ConstSharedPtr> detection_cache_;
 };
 
 } // namespace fs_fusion

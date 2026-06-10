@@ -3,7 +3,6 @@
 
 #include "types.hpp"
 #include <sensor_msgs/msg/image.hpp>
-#include <vision_msgs/msg/detection2_d_array.hpp>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/common/centroid.h>
@@ -25,13 +24,12 @@ public:
     ~FusionEngine() = default;
 
     /**
-     * @brief Performs consensus classification voting using masks and YOLO bboxes.
+     * @brief Performs consensus classification voting using semantic masks.
      *        Also incorporates the geometric upgrade heuristic to promote standard Orange cones to Big Orange.
      */
     uint8_t classifyCluster(
         const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
         const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-        const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
         const std::vector<int>& indices,
         const Eigen::Matrix4d& T_lidar_to_camera_opt,
         const Eigen::Matrix<double, 3, 4>& P_rect,
@@ -86,7 +84,6 @@ public:
         const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
         const std::vector<int>& indices,
         const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-        const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
         const Eigen::Matrix4d& T_lidar_to_camera_opt,
         const Eigen::Matrix<double, 3, 4>& P_rect,
         int camera_width, int camera_height,

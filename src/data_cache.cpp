@@ -27,14 +27,6 @@ void DataCache::addCameraMask(uint64_t ts, sensor_msgs::msg::Image::ConstSharedP
     }
 }
 
-void DataCache::addDetection(uint64_t ts, vision_msgs::msg::Detection2DArray::ConstSharedPtr msg) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    detection_cache_[ts] = msg;
-    while (detection_cache_.size() > 100) {
-        detection_cache_.erase(detection_cache_.begin());
-    }
-}
-
 sensor_msgs::msg::Image::ConstSharedPtr DataCache::matchCameraMask(uint64_t t_lidar_aligned, int64_t max_window_ns) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (camera_mask_cache_.empty()) return nullptr;
@@ -59,32 +51,6 @@ sensor_msgs::msg::Image::ConstSharedPtr DataCache::matchCameraMask(uint64_t t_li
         return nullptr;
     }
     return matched_mask;
-}
-
-vision_msgs::msg::Detection2DArray::ConstSharedPtr DataCache::matchDetection(uint64_t t_lidar_aligned, int64_t max_window_ns) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (detection_cache_.empty()) return nullptr;
-
-    auto it = detection_cache_.lower_bound(t_lidar_aligned);
-    uint64_t t_best = 0;
-    vision_msgs::msg::Detection2DArray::ConstSharedPtr matched_det = nullptr;
-
-    if (it != detection_cache_.end()) {
-        t_best = it->first;
-        matched_det = it->second;
-    }
-    if (it != detection_cache_.begin()) {
-        auto prev = std::prev(it);
-        if (!matched_det || std::abs(static_cast<int64_t>(prev->first - t_lidar_aligned)) < std::abs(static_cast<int64_t>(t_best - t_lidar_aligned))) {
-            matched_det = prev->second;
-            t_best = prev->first;
-        }
-    }
-
-    if (std::abs(static_cast<int64_t>(t_best - t_lidar_aligned)) > max_window_ns) {
-        return nullptr;
-    }
-    return matched_det;
 }
 
 sensor_msgs::msg::Image::ConstSharedPtr DataCache::matchRawImage(uint64_t t_ref, int64_t match_window) {

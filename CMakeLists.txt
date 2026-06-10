@@ -9,7 +9,6 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
-find_package(vision_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(message_filters REQUIRED)
@@ -49,7 +48,6 @@ ament_target_dependencies(lidar_camera_fusion_component
   rclcpp
   rclcpp_components
   sensor_msgs
-  vision_msgs
   visualization_msgs
   cv_bridge
   message_filters

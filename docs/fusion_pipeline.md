@@ -8,7 +8,7 @@ This document provides a comprehensive technical breakdown of the multi-sensor f
 
 ### 1.1 Triggering Strategy
 To avoid blocking callback threads while waiting for matched sensor pairs, the node implements an **asynchronous cache-lookup architecture**:
-*   All incoming sensor feeds (LiDAR points, Camera masks, YOLO detections, IMU data) are written immediately into thread-safe sliding buffers.
+*   All incoming sensor feeds (LiDAR points, Camera masks, IMU data) are written immediately into thread-safe sliding buffers.
 *   The execution of the core fusion pipeline is **actively triggered** only by the arrival of a new LiDAR cluster point cloud (`/perception/obstacles`), which operates at **10Hz** (or **20Hz** depending on LiDAR configuration). This ensures that the perception output rate matches the physical scanning frequency of the primary geometry sensor.
 
 ### 1.2 Temporal Jitter & Physical Displacement Bounds
@@ -19,7 +19,7 @@ $$
 
 where $`\Delta t_{\text{offset}} = t_{\text{cam\_first}} - t_{\text{lidar\_first}}`$ matches clock epochs, and $`t_{\text{shift}}`$ compensates for hardware pipeline latencies. 
 
-The pipeline searches the cache for the closest camera mask and bounding box frame captured within a temporal tolerance:
+The pipeline searches the cache for the closest camera mask frame captured within a temporal tolerance:
 $$
 |t_{\text{lidar\_aligned}} - t_{\text{cam}}| < \tau_{\text{tolerance}} \quad (\tau_{\text{tolerance}} = 50.0\text{ ms})
 $$
@@ -139,7 +139,7 @@ For camera-only cones (detected by the camera but not matched to a LiDAR cluster
     $$
     d_{\text{expected}} = \frac{H_{\text{phys}} \cdot f_y}{h_{\text{pixels}}}
     $$
-    where $f_y$ is the camera vertical focal length, $h_{\text{pixels}}$ is the connected component's pixel height, and the expected physical height $H_{\text{phys}}$ is resolved dynamically using the class ID detected by YOLO:
+    where $f_y$ is the camera vertical focal length, $h_{\text{pixels}}$ is the connected component's pixel height, and the expected physical height $H_{\text{phys}}$ is resolved dynamically using the class ID detected in the semantic mask:
     *   **Big Orange Cones (Class 4)**: $H_{\text{phys}} = 0.505\text{ meters}$
     *   **Standard Cones (Class 1, 2, 3, 5)**: $H_{\text{phys}} = 0.325\text{ meters}$
     

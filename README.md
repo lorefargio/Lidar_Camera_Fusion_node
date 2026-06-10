@@ -14,11 +14,11 @@ This package implements a high-performance, real-time sensory fusion node design
 - **Zero-Copy IPC via ROS 2 Components:** Leveraging ROS 2 Composable Node components inside a single shared memory process space. It passes pointer references instead of copying heavy topics (such as 1.2 MB ZED semantic mask images), reducing inter-process latency to near-zero.
 - **Multi-Core Parallel Execution:** Runs within a multi-threaded component container (`component_container_mt`) driven by a ROS 2 `MultiThreadedExecutor` to ensure parallel callback execution.
 - **Kinematic Rolling-Shutter Motion Compensation (Deskewing):** Compiles high-rate IMU data using a sliding window 5-point polynomial linear regression for accurate rigid-body angular and linear velocity estimation. Motion distortion (skewing) is resolved via Rodrigues' rotation formula.
-- **Robust Bounding Box Intersection Matching:** Maps 3D fused cone centroids directly to camera-detected YOLO 2D bounding boxes using a robust box-intersection heuristic with pixel-tolerance padding (avoiding single-pixel projected lookup failures).
+- **Precise Semantic Mask Consensus Matching:** Projects 3D LiDAR cluster centroids directly into the camera's semantic mask connected components (avoiding single-pixel lookup errors by checking neighborhood overlaps).
 - **Geometric Class Promotion ("Big Orange Cones"):** Automatically detects and promotes Standard Orange cones to Big Orange cones by comparing their 3D LiDAR cluster heights and dense 2D camera physical projection heights:
   
   $$
-  H_{\text{phys}} = \frac{\text{bbox}_h \cdot d_{\text{fused}}}{f_y} > 0.40\text{ m}
+  H_{\text{phys}} = \frac{h_{\text{pixels}} \cdot d_{\text{fused}}}{f_y} > 0.40\text{ m}
   $$
 - **Ultra-Lightweight Video HUD Projection:** Speeds up video generation by projecting and rendering only LiDAR points that fall inside a camera-detected mask canvas, completely bypassing background scenery point projections.
 - **Deterministic 1-to-1 Video Encoding:** Couples exactly one LiDAR sweep to one video frame at a static parameter FPS (default `10.0` Hz) to match the LiDAR scanning frequency, eliminating frame drops or time drift.

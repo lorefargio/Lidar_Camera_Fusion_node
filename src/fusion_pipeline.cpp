@@ -42,10 +42,6 @@ void FusionPipeline::addCameraMask(uint64_t ts, const sensor_msgs::msg::Image::C
     data_cache_->addCameraMask(ts, msg);
 }
 
-void FusionPipeline::addDetection(uint64_t ts, const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg) {
-    data_cache_->addDetection(ts, msg);
-}
-
 void FusionPipeline::addConePoints(uint64_t ts, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
     data_cache_->addConePoints(ts, msg);
 }
@@ -56,10 +52,6 @@ sensor_msgs::msg::PointCloud2::ConstSharedPtr FusionPipeline::matchConePoints(ui
 
 sensor_msgs::msg::Image::ConstSharedPtr FusionPipeline::matchCameraMask(uint64_t ts, int64_t tolerance) {
     return data_cache_->matchCameraMask(ts, tolerance);
-}
-
-vision_msgs::msg::Detection2DArray::ConstSharedPtr FusionPipeline::matchDetection(uint64_t ts, int64_t tolerance) {
-    return data_cache_->matchDetection(ts, tolerance);
 }
 
 void FusionPipeline::injectStaticTFs(const rclcpp::Time& time) {
@@ -90,7 +82,6 @@ void FusionPipeline::shutdown() {
 bool FusionPipeline::process(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
     const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
     const Eigen::Matrix<double, 3, 4>& P_rect,
     std::vector<ConeDetection>& out_final_detections,
     std::vector<ConeDetection>& out_camera_only_detections,

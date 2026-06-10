@@ -5,14 +5,11 @@ namespace fs_fusion {
 uint8_t FusionEngine::classifyCluster(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
     const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
     const std::vector<int>& indices,
     const Eigen::Matrix4d& T_lidar_to_camera_opt,
     const Eigen::Matrix<double, 3, 4>& P_rect,
     int camera_width, int camera_height,
     const rclcpp::Logger& logger) {
-    
-    (void)detection_msg; // Bypassed YOLO bounding boxes entirely per request
 
     cv::Mat mask_canvas;
     try {
@@ -514,13 +511,12 @@ bool FusionEngine::validateLidarCone(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
     const std::vector<int>& indices,
     const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg,
     const Eigen::Matrix4d& T_lidar_to_camera_opt,
     const Eigen::Matrix<double, 3, 4>& P_rect,
     int camera_width, int camera_height,
     const rclcpp::Logger& logger) {
     
-    uint8_t cls = classifyCluster(pcl_cloud, camera_msg, detection_msg, indices, 
+    uint8_t cls = classifyCluster(pcl_cloud, camera_msg, indices, 
                                   T_lidar_to_camera_opt, P_rect, camera_width, camera_height, logger);
     return (cls > 0);
 }

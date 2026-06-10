@@ -92,10 +92,6 @@ LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
         "/perception/camera_mask_canvas", qos_reliable,
         std::bind(&LidarCameraFusionNode::cameraMaskCallback, this, std::placeholders::_1));
 
-    detection_sub_ = this->create_subscription<vision_msgs::msg::Detection2DArray>(
-        "/perception/detections", qos_reliable,
-        std::bind(&LidarCameraFusionNode::detectionCallback, this, std::placeholders::_1));
-
     info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
         "/zed/zed_node/rgb/color/rect/camera_info", qos_reliable,
         std::bind(&LidarCameraFusionNode::cameraInfoCallback, this, std::placeholders::_1));
@@ -260,10 +256,9 @@ void LidarCameraFusionNode::conePointsCallback(const sensor_msgs::msg::PointClou
             uint64_t t_lidar_aligned = static_cast<uint64_t>(static_cast<int64_t>(t_pending) + timeshift_ns);
 
             sensor_msgs::msg::Image::ConstSharedPtr matched_mask = pipeline_->matchCameraMask(t_lidar_aligned, 500000000LL);
-            vision_msgs::msg::Detection2DArray::ConstSharedPtr matched_det = pipeline_->matchDetection(t_lidar_aligned, 500000000LL);
 
-            if (matched_mask && matched_det) {
-                fusionCallback(pending_obstacles_msg_, matched_mask, matched_det);
+            if (matched_mask) {
+                fusionCallback(pending_obstacles_msg_, matched_mask);
             }
             pending_obstacles_msg_ = nullptr;
         }
@@ -274,12 +269,6 @@ void LidarCameraFusionNode::cameraMaskCallback(const sensor_msgs::msg::Image::Co
     count_camera_masks_received_++;
     uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
     pipeline_->addCameraMask(ts, msg);
-}
-
-void LidarCameraFusionNode::detectionCallback(const vision_msgs::msg::Detection2DArray::ConstSharedPtr msg) {
-    count_detections_received_++;
-    uint64_t ts = msg->header.stamp.sec * 1000000000ULL + msg->header.stamp.nanosec;
-    pipeline_->addDetection(ts, msg);
 }
 
 void LidarCameraFusionNode::lidarObstaclesCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
@@ -296,17 +285,16 @@ void LidarCameraFusionNode::lidarObstaclesCallback(const sensor_msgs::msg::Point
     uint64_t t_lidar_aligned = static_cast<uint64_t>(static_cast<int64_t>(ts) + timeshift_ns);
 
     sensor_msgs::msg::Image::ConstSharedPtr matched_mask = pipeline_->matchCameraMask(t_lidar_aligned, 500000000LL);
-    vision_msgs::msg::Detection2DArray::ConstSharedPtr matched_det = pipeline_->matchDetection(t_lidar_aligned, 500000000LL);
 
-    if (!matched_mask || !matched_det) {
+    if (!matched_mask) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-            "Synchronized camera mask/detections missing from cache. Skipping frame...");
+            "Synchronized camera mask missing from cache. Skipping frame...");
         return;
     }
 
     auto cone_points_msg = pipeline_->matchConePoints(ts);
     if (cone_points_msg) {
-        fusionCallback(msg, matched_mask, matched_det);
+        fusionCallback(msg, matched_mask);
         pending_obstacles_msg_ = nullptr;
     } else {
         pending_obstacles_msg_ = msg;
@@ -315,8 +303,7 @@ void LidarCameraFusionNode::lidarObstaclesCallback(const sensor_msgs::msg::Point
 
 void LidarCameraFusionNode::fusionCallback(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const vision_msgs::msg::Detection2DArray::ConstSharedPtr& detection_msg) {
+    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg) {
 
     if (!camera_info_received_) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Waiting for CameraInfo matrix...");
@@ -340,7 +327,6 @@ void LidarCameraFusionNode::fusionCallback(
     bool ok = pipeline_->process(
         lidar_msg,
         camera_msg,
-        detection_msg,
         P_rect_,
         final_detections,
         camera_only_cones,
