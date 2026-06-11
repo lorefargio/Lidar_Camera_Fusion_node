@@ -105,7 +105,6 @@ LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
         std::bind(&LidarCameraFusionNode::conePointsCallback, this, std::placeholders::_1));
 
     // Publishers
-    fused_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/fusion/colored_cones", qos_sensor);
     marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/fusion/markers", qos_sensor);
     debug_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/fusion/debug_projection", qos_sensor);
 }
@@ -358,29 +357,7 @@ void LidarCameraFusionNode::fusionCallback(
         : 0.0;
     enhanced_fov_fused_ratio_history_.push_back(enhanced_percentage);
 
-    // ─── Publish Colored Cones PointCloud (Fused + Camera-Only) ──────────────
-    pcl::PointCloud<pcl::PointXYZI> out_cloud;
-    out_cloud.reserve(final_detections.size() + camera_only_cones.size());
-    for (const auto& det : final_detections) {
-        pcl::PointXYZI p;
-        p.x = det.x; 
-        p.y = det.y; 
-        p.z = det.z;
-        p.intensity = static_cast<float>(det.class_id);
-        out_cloud.push_back(p);
-    }
-    for (const auto& det : camera_only_cones) {
-        pcl::PointXYZI p;
-        p.x = det.x;
-        p.y = det.y;
-        p.z = det.z;
-        p.intensity = static_cast<float>(det.class_id);
-        out_cloud.push_back(p);
-    }
-    auto out_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
-    pcl::toROSMsg(out_cloud, *out_msg);
-    out_msg->header = lidar_msg->header;
-    fused_pub_->publish(std::move(out_msg));
+
 
     // ─── Publish RViz Markers (Fused + Camera-Only) ──────────────────────────
     std::vector<ConeDetection> all_cones = final_detections;

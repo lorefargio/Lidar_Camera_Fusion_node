@@ -2,7 +2,7 @@
 
 ![ROS 2](https://img.shields.io/badge/ros2-humble-blue.svg)
 ![Language](https://img.shields.io/badge/language-C%2B%2B17-green.svg)
-![Build](https://img.shields.io/badge/build-colcon-orange.svg)
+
 
 This package implements a high-performance, real-time sensory fusion node designed for Formula Student Driverless vehicles. The system integrates geometric 3D data from a LiDAR with dense semantic information from a Camera (e.g., ZED) to precisely classify and estimate the 3D position and color of track boundary cones.
 
@@ -13,7 +13,6 @@ This package implements a high-performance, real-time sensory fusion node design
 - **Flat Architecture (C++ Production-Grade):** Purely decoupled C++ implementation separating declarations in `include/*.hpp` and definitions in `src/*.cpp` for clean maintenance and high compiler optimization.
 - **Zero-Copy IPC via ROS 2 Components:** Leveraging ROS 2 Composable Node components inside a single shared memory process space. It passes pointer references instead of copying heavy topics (such as 1.2 MB ZED semantic mask images), reducing inter-process latency to near-zero.
 - **Multi-Core Parallel Execution:** Runs within a multi-threaded component container (`component_container_mt`) driven by a ROS 2 `MultiThreadedExecutor` to ensure parallel callback execution.
-- **Kinematic Rolling-Shutter Motion Compensation (Deskewing):** Compiles high-rate IMU data using a sliding window 5-point polynomial linear regression for accurate rigid-body angular and linear velocity estimation. Motion distortion (skewing) is resolved via Rodrigues' rotation formula.
 - **Precise Semantic Mask Consensus Matching:** Projects 3D LiDAR cluster centroids directly into the camera's semantic mask connected components (avoiding single-pixel lookup errors by checking neighborhood overlaps).
 - **Geometric Class Promotion ("Big Orange Cones"):** Automatically detects and promotes Standard Orange cones to Big Orange cones by comparing their 3D LiDAR cluster heights and dense 2D camera physical projection heights:
   
@@ -21,8 +20,6 @@ This package implements a high-performance, real-time sensory fusion node design
   H_{\text{phys}} = \frac{h_{\text{pixels}} \cdot d_{\text{fused}}}{f_y} > 0.40\text{ m}
   $$
 - **Ultra-Lightweight Video HUD Projection:** Speeds up video generation by projecting and rendering only LiDAR points that fall inside a camera-detected mask canvas, completely bypassing background scenery point projections.
-- **Deterministic 1-to-1 Video Encoding:** Couples exactly one LiDAR sweep to one video frame at a static parameter FPS (default `10.0` Hz) to match the LiDAR scanning frequency, eliminating frame drops or time drift.
-- **Physics-Aligned G-G Diagram:** Renders a G-G inertial diagram in the HUD with correct kinematic displacement directions (accelerating forward pushes the dot backward; turning right pushes the dot left).
 
 ---
 
@@ -35,9 +32,9 @@ Lidar_Camera_Fusion_node/
 ├── include/                    # Decoupled C++ headers
 │   ├── clock_aligner.hpp
 │   ├── data_cache.hpp
-│   ├── deskew_engine.hpp
 │   ├── fusion_engine.hpp
-│   ├── imu_interpolator.hpp
+│   ├── fusion_pipeline.hpp
+│   ├── pipeline_config.hpp
 │   ├── transform_manager.hpp
 │   ├── types.hpp
 │   ├── visualizer_hud.hpp
@@ -45,16 +42,15 @@ Lidar_Camera_Fusion_node/
 ├── src/                        # C++ Source implementations
 │   ├── clock_aligner.cpp
 │   ├── data_cache.cpp
-│   ├── deskew_engine.cpp
 │   ├── fusion_engine.cpp
-│   ├── imu_interpolator.cpp
+│   ├── fusion_pipeline.cpp
 │   ├── transform_manager.cpp
 │   ├── visualizer_hud.cpp
 │   └── lidar_camera_fusion_node.cpp
 ├── launch/                     # Unified multi-threaded Python launch files
 │   ├── fusion_only.launch.py   # Launch only the fusion container
 │   ├── fusion_full_system.launch.py # Launch fusion + camera + LiDAR nodes
-│   └── fusion_launch.py        # Backward compatible launch wrapper
+│   └── fusion_lidar_zero_copy.launch.py # Launch zero-copy component container
 └── docs/                       # Comprehensive academic thesis sheets
     └── fusion_pipeline.md      # Consolidated sensory fusion pipeline spec
 ```
@@ -67,16 +63,22 @@ The following parameters are declared inside the C++ node and can be set in laun
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `use_deskewing` | `bool` | `true` | Enables/Disables IMU-based motion distortion deskewing (replaced legacy `visualization_mode`). |
-| `timeshift` | `double` | `0.0` | Calibration clock drift offset in milliseconds to align different hardware clocks. |
-| `roll` | `double` | `0.0` | Camera-to-LiDAR extrinsic roll calibration adjustment in degrees. |
-| `pitch` | `double` | `0.0` | Camera-to-LiDAR extrinsic pitch calibration adjustment in degrees. |
-| `yaw` | `double` | `0.0` | Camera-to-LiDAR extrinsic yaw calibration adjustment in degrees. |
-| `write_video` | `bool` | `false` | When true, encodes the HUD-projected video and writes it asynchronously to disk. |
-| `video_fps` | `double` | `10.0` | Frame rate at which the OpenCV VideoWriter encodes frames (matches LiDAR frequency). |
-| `video_output_path`| `string` | `"fused_deskewed_hud.mp4"` | File path where the output MP4/AVI debug video is written. |
-| `max_depth` | `double` | `20.0` | Maximum distance (meters) for LiDAR projection and fusion. |
+| `extrinsic_rotation` | `double_array` | `{0.999743, ...}` | Camera-to-LiDAR extrinsic rotation matrix (flattened row-major). |
+| `extrinsic_translation`| `double_array` | `{0.0543494, ...}` | Camera-to-LiDAR extrinsic translation vector [x, y, z]. |
+| `roll` | `double` | `0.0` | Roll extrinsic rotation correction in degrees. |
+| `pitch`| `double` | `0.0` | Pitch extrinsic rotation correction in degrees. |
+| `yaw` | `double` | `0.0` | Yaw extrinsic rotation correction in degrees. |
+| `timeshift_ms` (or `timeshift`) | `double` | `0.0` | Temporal synchronization shift offset in milliseconds. |
+| `vio_latency_ms` | `double` | `33.0` | Baseline latency delay parameter of the VIO sensor (ms). |
+| `max_depth` | `double` | `20.0` | Maximum distance range (meters) for LiDAR projection and fusion. |
 | `point_size` | `int` | `1` | Size of projected LiDAR points rendered in the visualizer HUD. |
+| `write_video` | `bool` | `false` | When true, encodes the HUD-projected video and writes it asynchronously to disk. |
+| `video_output_path`| `string` | `"fused_deskewed_hud.mp4"`| File path where the output MP4 debug video is written. |
+| `video_fps` | `double` | `10.0` | Frame rate at which the OpenCV VideoWriter encodes frames (matches LiDAR frequency). |
+| `fallback_static_tf` | `bool` | `true` | Enables static calibration fallback when dynamic VIO transforms fail. |
+| `camera_depth_clustering_tol` | `double` | `0.6` | Depth gap threshold in meters for 1D camera-only point clustering. |
+| `camera_depth_coherence_tol` | `double` | `0.2` | Max relative error margin between estimated and pinhole expected depth (e.g. 0.2 = 20%). |
+| `use_deskewing` | `bool` | `true` | Declare launch parameter for deskewing integration (relocated to LiDAR node). |
 
 ---
 
@@ -111,25 +113,25 @@ ros2 launch lidar_camera_fusion_node fusion_only.launch.py \
 ```
 
 ### 2. Run the Full Perception Stack
-To launch camera nodes, LiDAR nodes, and the fusion container together for live vehicle operation:
+To launch camera, LiDAR, and fusion component nodes in a single shared-memory component container:
 
 ```bash
-ros2 launch lidar_camera_fusion_node fusion_full_system.launch.py \
-    use_deskewing:=true \
-    timeshift:=0.0
+ros2 launch lidar_camera_fusion_node fusion_full_system.launch.py
 ```
 
 ---
 
 ## 📘 Thesis Technical Sheets
 
-For a rigorous, mathematical explanation of our software and engineering choices, please check the dedicated sheets in the `docs/` folder:
-1. **[Composable Component IPC](docs/1_components_ipc.md)** - Intracontainer memory sharing and thread safety.
-2. **[Multi-Sensor Temporal Sync & Caching](docs/2_temporal_sync.md)** - Approximate time matching and clock drift compensation.
-3. **[Rigidbody Kinematics & Point Cloud Deskewing](docs/3_kinematics_deskewing.md)** - Rodrigues' rotations and velocity polynomials.
-4. **[Consensus Voting & Geometric Promotion](docs/4_consensus_voting.md)** - Overlap IoU mapping and "Big Orange" promoting.
-5. **[High-Performance HUD Visualization](docs/5_rendering_hud.md)** - OpenCV background thread encoding and physics G-G plotting.
-6. **[Pipeline Optimization Proposal](docs/6_deskewing_pipeline_optimization.md)** - Relocating deskewing and ground removal to the LiDAR node for zero-copy and sub-millisecond execution.
+For a rigorous, mathematical explanation of our software and engineering choices, please check the consolidated sensory fusion specification in the `docs/` folder:
+* **[Consolidated Sensory Fusion Specification](docs/fusion_pipeline.md)** - Explains the entire multi-sensor pipeline, detailing:
+  - **System Architecture & Temporal Sync** (Section 1)
+  - **Spatial Projection & Coordinate Calibration** (Section 2)
+  - **Mask-Only Consensus Matching & Overlap Checks** (Section 3)
+  - **Geometric Big Orange Cone Promotion** (Section 4)
+  - **Single-Pass Connected Components (CC) Optimization & Camera-Only Depth Reconstruction** (Section 5)
+  - **High-Performance Debug Visualizer HUD & Physics-Aligned G-G Diagram** (Section 6)
+  - **Dynamic VIO Motion Compensation & Adaptive Latency Estimation** (Section 7)
 
 ---
 

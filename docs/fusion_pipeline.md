@@ -55,29 +55,95 @@ For each LiDAR point $`P_L = [X_L, Y_L, Z_L, 1]^T`$:
 
 ---
 
-## 3. Mask-Only Association & SOTA Constraints
+## 3. Mask-Only Association 
 
 To achieve state-of-the-art robustness against background noise and occlusions, the fusion engine bypasses bounding box classification entirely and matches 3D LiDAR clusters to pixel-precise semantic segmentation masks under strict overlap and uniqueness constraints:
 
 ```mermaid
 graph TD
-    LiDAR[3D LiDAR Cluster] -->|Project Points| Proj[Projected Pixels]
-    Proj -->|Filter by Image Bounds| FOV{In Camera FOV?}
-    
-    FOV -->|No| OutFOV[Publish Geometry: Class 0 - Gray]
-    FOV -->|Yes| Mask[Compare with Semantic Mask]
-    
-    Mask -->|Count Pixels Inside Mask| Overlap{Overlap >= 60%?}
-    Overlap -->|No| Reject[Publish Geometry: Class 0 - Gray]
-    Overlap -->|Yes| Group[Group by Connected Component Label]
-    
-    Group -->|Multiple Clusters per Label| Unique{Min Depth Check}
-    Unique -->|Closest Cluster| Classify[Classify: Class 1-5]
-    Unique -->|Other Clusters| Reject
-    
-    Classify -->|Class 3 / 4| HCheck{LiDAR Cluster Height}
-    HCheck -->|Height > 0.38m| Big["Class 4: Big Orange"]
-    HCheck -->|Height <= 0.38m| Std["Class 3: Orange"]
+    %% Subgraph Sensor Inputs
+    subgraph Subscriptions ["1. Topic Subscriptions"]
+        T_Obstacles["/perception/obstacles (LiDAR Trigger Clusters)"]
+        T_ConePts["/perception/cone_points (Raw Obstacle Scan)"]
+        T_Mask["/perception/camera_mask_canvas (Semantic Mask)"]
+    end
+
+    %% Subgraph Sync
+    subgraph Sync ["2. Synchronisation & Alignment"]
+        Cache["DataCache sliding buffers"]
+        T_Obstacles --> Cache
+        T_ConePts --> Cache
+        T_Mask --> Cache
+        
+        Trigger["LiDAR obstacles trigger pipeline (10Hz)"]
+        Trigger --> Match["Match nearest Mask in cache (max window 50ms)"]
+        Cache --> Match
+    end
+
+    %% Subgraph LiDAR Fusion
+    subgraph LiDAR_Fusion ["3. Standard 3D LiDAR-Camera Sensory Fusion"]
+        P_Proj["Project LiDAR Cluster points to 2D image plane"]
+        Match --> P_Proj
+        
+        FP_Check["False Positive? Mask empty?"]
+        P_Proj --> FP_Check
+        FP_Check -->|Yes| FP_Discard["Discard clusters in FOV"]
+        
+        FP_Check -->|No| SoftMatch["Soft Proximity Matching: check 5x5 neighborhood if label=0"]
+        
+        SoftMatch --> OverlapCheck["Overlap check: >= 60% points in mask?"]
+        
+        OverlapCheck -->|No| Class0_Out["Unclassified (Class 0 - Gray)"]
+        
+        OverlapCheck -->|Yes| CC_Group["Group by Connected Component Label"]
+        
+        CC_Group --> UniqueCheck["1-to-1 Uniqueness: Multiple clusters per CC?"]
+        UniqueCheck -->|No| Consensus["Majority Consensus Voting"]
+        UniqueCheck -->|Yes| MinDepth["Keep closest cluster (min Z_C), others -> Class 0"]
+        MinDepth --> Consensus
+        
+        Consensus --> HeightCheck["Orange Cone? Class 3/4?"]
+        HeightCheck -->|No| FusedOut["Classified Cone (Class 1, 2, 5)"]
+        
+        HeightCheck -->|Yes| HRange["Physical Height H_phys > 0.38m?"]
+        HRange -->|Yes| Promote["Promote to Class 4 (Big Orange)"]
+        HRange -->|No| KeepStd["Keep Class 3 (Standard Orange)"]
+    end
+
+    %% Subgraph Camera-Only
+    subgraph Cam_Only ["4. Camera-Only Depth Reconstruction (Unmatched CCs)"]
+        FindUnmatched["Find connected components (CC) with no matched LiDAR cluster"]
+        Match & CC_Group --> FindUnmatched
+        
+        ZBuf["Project raw scan points to image plane Z-buffer"]
+        T_ConePts --> ZBuf
+        
+        ExtractDepths["Extract Z-depths within CC mask bounds"]
+        ZBuf & FindUnmatched --> ExtractDepths
+        
+        Clustering["1D Depth Clustering: group depths by gap < camera_depth_clustering_tol (0.6m)"]
+        ExtractDepths --> Clustering
+        
+        SelectClosest["Select closest cluster & calculate median depth as estimated_depth"]
+        Clustering --> SelectClosest
+        
+        Coherence["Monocular Coherence: E_relative <= camera_depth_coherence_tol (0.2)?"]
+        SelectClosest --> Coherence
+        
+        Coherence -->|No| DiscardCam["Discard (Incoherent background)"]
+        
+        Coherence -->|Yes| RangeLimit["depth < max_depth?"]
+        RangeLimit -->|No| DiscardCam
+        RangeLimit -->|Yes| BackProject["Back-project 3D position and assign CC class ID"]
+    end
+
+    %% Outputs
+    subgraph Outputs ["5. Output Generation"]
+        Pub_Markers["/fusion/markers (visualization_msgs/MarkerArray)"]
+    end
+
+    FusedOut & Promote & KeepStd & Class0_Out & FP_Discard --> Pub_Markers
+    BackProject --> Pub_Markers
 ```
 
 ### 3.1 Overlap Constraint
@@ -149,7 +215,7 @@ For camera-only cones (detected by the camera but not matched to a LiDAR cluster
     $$
     exceeds the configurable threshold `camera_depth_coherence_tol` (default `0.2`, representing a 20% margin of error), the detection is rejected as incoherent background contamination.
 *   **Configurable Range Limit**: Instead of a hardcoded 10.0m threshold, the candidate depth must simply be less than the configurable `max_depth` parameter (e.g., `20.0`m).
-*   Camera-only cones passing all validation checks are back-projected in 3D using the estimated depth and published to the `/fusion/colored_cones` point cloud and `/fusion/markers` array.
+*   Camera-only cones passing all validation checks are back-projected in 3D using the estimated depth and published to the `/fusion/markers` array.
 *   To prevent duplication, any connected component matching a LiDAR-detected cluster is immediately flagged. These components skip the camera-only depth search, ensuring LiDAR geometry is never overridden.
 
 ### 5.3 Diagnostics & Statistical Logging

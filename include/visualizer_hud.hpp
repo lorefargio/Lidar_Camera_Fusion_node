@@ -75,7 +75,7 @@ public:
     bool isVideoFpsReady() const;
 
     /**
-     * @brief Renders the entire debug frame with projections, connected components, G-G diagram, and bounding boxes.
+     * @brief Renders the entire debug frame with projections, connected components, G-G diagram, and connected component bounding boxes.
      */
     void renderHUD(
         cv::Mat& debug_frame,

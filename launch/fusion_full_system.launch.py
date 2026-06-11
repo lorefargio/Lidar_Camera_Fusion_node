@@ -89,7 +89,7 @@ def generate_launch_description():
         description='Max relative error percentage between LiDAR cluster depth and monocular expected depth (e.g. 0.2 is 20%)'
     )
 
-    # 2. Declare Launch Arguments for the Camera Bounding Box/Mask Detection Node
+    # 2. Declare Launch Arguments for the Camera Semantic Mask Detection Node
     yolo_engine_path_arg = DeclareLaunchArgument(
         'yolo_engine_path', default_value=default_engine_path,
         description='Absolute path to the TensorRT .engine model file'
