@@ -390,6 +390,18 @@ void FusionEngine::estimateCameraOnlyConeDepths(
         int area = stats.at<int>(label, cv::CC_STAT_AREA);
         if (area < 15) continue;
 
+        // Extract bounding box dimensions
+        int left = stats.at<int>(label, cv::CC_STAT_LEFT);
+        int top = stats.at<int>(label, cv::CC_STAT_TOP);
+        int width = stats.at<int>(label, cv::CC_STAT_WIDTH);
+        int height = stats.at<int>(label, cv::CC_STAT_HEIGHT);
+
+        // Clamp boundaries to prevent out-of-bounds access
+        int start_x = std::max(0, left);
+        int start_y = std::max(0, top);
+        int end_x = std::min(left + width, mask_canvas.cols);
+        int end_y = std::min(top + height, mask_canvas.rows);
+
         // Resolve classification class FIRST to know the expected physical height
         int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
         int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
@@ -401,8 +413,8 @@ void FusionEngine::estimateCameraOnlyConeDepths(
         if (class_val == 0) {
             std::vector<uint8_t> vals;
             vals.reserve(area);
-            for (int v = 0; v < mask_canvas.rows; ++v) {
-                for (int u = 0; u < mask_canvas.cols; ++u) {
+            for (int v = start_y; v < end_y; ++v) {
+                for (int u = start_x; u < end_x; ++u) {
                     if (labels.at<int>(v, u) == label) {
                         vals.push_back(mask_canvas.at<uint8_t>(v, u));
                     }
@@ -421,8 +433,8 @@ void FusionEngine::estimateCameraOnlyConeDepths(
         // Extract all valid LiDAR depths within mask component
         std::vector<float> depths;
         depths.reserve(area);
-        for (int v = 0; v < mask_canvas.rows; ++v) {
-            for (int u = 0; u < mask_canvas.cols; ++u) {
+        for (int v = start_y; v < end_y; ++v) {
+            for (int u = start_x; u < end_x; ++u) {
                 if (labels.at<int>(v, u) != label) continue;
                 int uf = static_cast<int>(u / scale_x);
                 int vf = static_cast<int>(v / scale_y);

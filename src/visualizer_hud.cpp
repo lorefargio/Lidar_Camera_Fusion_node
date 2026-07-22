@@ -150,6 +150,17 @@ void VisualizerHUD::videoWriterWorker() {
             video_queue_cv_.wait(lock, [this] {
                 return !video_queue_.empty() || !video_writer_running_;
             });
+
+            // If we are shutting down, discard ALL remaining frames in the queue
+            // to ensure instant exit (< 50ms) and prevent SIGTERM / SIGKILL.
+            if (!video_writer_running_ && !video_queue_.empty()) {
+                RCLCPP_WARN(logger_, "Shutting down: discarding %zu excess frames from queue to ensure instant exit.", 
+                            video_queue_.size());
+                while (!video_queue_.empty()) {
+                    video_queue_.pop();
+                }
+            }
+
             if (video_queue_.empty() && !video_writer_running_) {
                 break;
             }
@@ -223,6 +234,15 @@ void VisualizerHUD::renderHUD(
     double scale_x = (w_frame > 0) ? (static_cast<double>(mask_canvas.cols) / w_frame) : 1.0;
     double scale_y = (h_frame > 0) ? (static_cast<double>(mask_canvas.rows) / h_frame) : 1.0;
 
+    // Precompute connected components in mask canvas to associate projected points with labels
+    cv::Mat binary_mask;
+    cv::threshold(mask_canvas, binary_mask, 0, 255, cv::THRESH_BINARY);
+    cv::Mat labels, stats, centroids_cc;
+    int num_labels = cv::connectedComponentsWithStats(binary_mask, labels, stats, centroids_cc);
+
+    std::vector<std::vector<double>> depths_per_label(num_labels);
+    std::vector<uint8_t> class_per_label(num_labels, 0);
+
     static const std::map<int, cv::Scalar> class_colors = {
         {1, cv::Scalar(255,   0,   0)},   // Blue cone
         {2, cv::Scalar(128, 128, 128)},   // Fallen cone (gray)
@@ -251,10 +271,13 @@ void VisualizerHUD::renderHUD(
 
         int u_mask = static_cast<int>(u * scale_x);
         int v_mask = static_cast<int>(v * scale_y);
+        
+        int label = 0;
         uint8_t c_val = 0;
         if (u_mask >= 0 && u_mask < mask_canvas.cols &&
             v_mask >= 0 && v_mask < mask_canvas.rows) {
             c_val = mask_canvas.at<uint8_t>(v_mask, u_mask);
+            label = labels.at<int>(v_mask, u_mask);
         }
 
         // Only draw points that belong to cones found by the camera (inside a valid mask)
@@ -270,6 +293,13 @@ void VisualizerHUD::renderHUD(
                 static_cast<uint8_t>(color[2]));
         } else {
             cv::circle(debug_frame, cv::Point(u, v), sz, color, -1);
+        }
+
+        // Accumulate depth and class information for this label
+        if (label > 0 && label < num_labels) {
+            double range = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            depths_per_label[label].push_back(range);
+            class_per_label[label] = c_val;
         }
     }
 
@@ -337,18 +367,19 @@ void VisualizerHUD::renderHUD(
             c_val = mask_canvas.at<uint8_t>(v_mask, u_mask);
         }
 
-        cv::Scalar color_cone = (c_val > 0 && class_colors.count(c_val))
-            ? class_colors.at(c_val)
-            : cv::Scalar(255, 0, 255);
-        int sz = (c_val > 0 && class_colors.count(c_val))
-            ? point_size_ + 2
-            : point_size_ + 1;
+        // Only draw cone centroids that project onto a valid camera mask (exclude Lidar-only centroids)
+        if (c_val == 0 || !class_colors.count(c_val)) continue;
+
+        cv::Scalar color_cone = class_colors.at(c_val);
+        int sz = point_size_ + 2;
 
         cv::circle(debug_frame, cv::Point(u, v), sz, color_cone, -1, cv::LINE_AA);
     }
 
     // 3. Draw class-colored dots over validated fused centroids
     for (const auto& det : final_detections) {
+        if (det.class_id == 0 || !class_colors.count(det.class_id)) continue;
+
         Eigen::Vector4d p_l(det.x, det.y, det.z, 1.0);
         Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_l;
         if (p_cam[2] > 0.1) {
@@ -356,9 +387,7 @@ void VisualizerHUD::renderHUD(
             int u = static_cast<int>(p_2d[0] / p_2d[2]);
             int v = static_cast<int>(p_2d[1] / p_2d[2]);
             if (u >= 0 && u < w_frame && v >= 0 && v < h_frame) {
-                cv::Scalar color_det = class_colors.count(det.class_id)
-                    ? class_colors.at(det.class_id)
-                    : cv::Scalar(128, 128, 128); // Grey for class_id = 0 (unclassified)
+                cv::Scalar color_det = class_colors.at(det.class_id);
                 cv::circle(debug_frame, cv::Point(u, v), 6, color_det, -1, cv::LINE_AA);
                 cv::circle(debug_frame, cv::Point(u, v), 6, cv::Scalar(255, 255, 255), 1, cv::LINE_AA); // nice white outline
             }
@@ -366,11 +395,6 @@ void VisualizerHUD::renderHUD(
     }
 
     // 4. Draw bounding boxes around camera connected components
-    cv::Mat binary_mask;
-    cv::threshold(mask_canvas, binary_mask, 0, 255, cv::THRESH_BINARY);
-    cv::Mat labels, stats, centroids_cc;
-    int num_labels = cv::connectedComponentsWithStats(binary_mask, labels, stats, centroids_cc);
-
     for (int label = 1; label < num_labels; ++label) {
         int area = stats.at<int>(label, cv::CC_STAT_AREA);
         if (area < 15) continue;
@@ -389,6 +413,15 @@ void VisualizerHUD::renderHUD(
         int fused_idx = -1;
         double min_depth = 999999.0;
 
+        int left = stats.at<int>(label, cv::CC_STAT_LEFT);
+        int top = stats.at<int>(label, cv::CC_STAT_TOP);
+        int width = stats.at<int>(label, cv::CC_STAT_WIDTH);
+        int height = stats.at<int>(label, cv::CC_STAT_HEIGHT);
+        
+        // Define a dynamic tolerance margin based on the size of the camera connected component
+        int margin_x = std::max(6, static_cast<int>(width * 0.15));
+        int margin_y = std::max(6, static_cast<int>(height * 0.15));
+
         for (size_t idx = 0; idx < final_detections.size(); ++idx) {
             const auto& fused = final_detections[idx];
             if (fused.class_id == 0) continue; 
@@ -406,17 +439,19 @@ void VisualizerHUD::renderHUD(
             int v_mask = static_cast<int>(v * scale_y);
 
             bool matched = false;
-            // Neighborhood search in a 5x5 window on mask coordinates
-            for (int dy = -2; dy <= 2 && !matched; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    int ny = v_mask + dy;
-                    int nx = u_mask + dx;
-                    if (nx >= 0 && nx < mask_canvas.cols && ny >= 0 && ny < mask_canvas.rows) {
-                        if (labels.at<int>(ny, nx) == label) {
-                            matched = true;
-                            break;
-                        }
-                    }
+            // 1. Try exact label match at the projected pixel coordinate
+            if (u_mask >= 0 && u_mask < mask_canvas.cols &&
+                v_mask >= 0 && v_mask < mask_canvas.rows) {
+                if (labels.at<int>(v_mask, u_mask) == label) {
+                    matched = true;
+                }
+            }
+
+            // 2. If exact match fails (due to minor calibration/sync offsets), check if the projection falls within the bounding box (with margin)
+            if (!matched) {
+                if (u_mask >= left - margin_x && u_mask < left + width + margin_x &&
+                    v_mask >= top - margin_y && v_mask < top + height + margin_y) {
+                    matched = true;
                 }
             }
 
@@ -447,16 +482,19 @@ void VisualizerHUD::renderHUD(
                 int v_mask = static_cast<int>(v * scale_y);
 
                 bool matched = false;
-                for (int dy = -2; dy <= 2 && !matched; ++dy) {
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        int ny = v_mask + dy;
-                        int nx = u_mask + dx;
-                        if (nx >= 0 && nx < mask_canvas.cols && ny >= 0 && ny < mask_canvas.rows) {
-                            if (labels.at<int>(ny, nx) == label) {
-                                matched = true;
-                                break;
-                            }
-                        }
+                // 1. Try exact label match
+                if (u_mask >= 0 && u_mask < mask_canvas.cols &&
+                    v_mask >= 0 && v_mask < mask_canvas.rows) {
+                    if (labels.at<int>(v_mask, u_mask) == label) {
+                        matched = true;
+                    }
+                }
+
+                // 2. Try bounding box match with tolerance
+                if (!matched) {
+                    if (u_mask >= left - margin_x && u_mask < left + width + margin_x &&
+                        v_mask >= top - margin_y && v_mask < top + height + margin_y) {
+                        matched = true;
                     }
                 }
 

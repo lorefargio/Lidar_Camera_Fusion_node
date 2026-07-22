@@ -49,7 +49,7 @@ def generate_launch_description():
     )
     
     max_depth_arg = DeclareLaunchArgument(
-        'max_depth', default_value='20.0',
+        'max_depth', default_value='30.0',
         description='Maximum depth limit to filter point cloud colormap rendering (meters)'
     )
     
@@ -74,7 +74,7 @@ def generate_launch_description():
     )
     
     camera_depth_coherence_tol_arg = DeclareLaunchArgument(
-        'camera_depth_coherence_tol', default_value='0.2',
+        'camera_depth_coherence_tol', default_value='0.6',
         description='Max relative error percentage between LiDAR cluster depth and monocular expected depth (e.g. 0.2 is 20%)'
     )
 

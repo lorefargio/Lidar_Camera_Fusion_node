@@ -2,6 +2,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <cv_bridge/cv_bridge.h>
 #include <chrono>
+#include <fstream>
 
 namespace fs_fusion {
 
@@ -77,6 +78,27 @@ void FusionPipeline::shutdown() {
         RCLCPP_INFO(logger_, "  - VIO Alignment Successes    : %lu / %lu (%.2f %%)", success, total, ratio);
         RCLCPP_INFO(logger_, "==================================================================");
     }
+
+    // Write performance profile history to a CSV file
+    if (!profile_history_.empty()) {
+        std::string csv_path = "fusion_performance_profile.csv";
+        std::ofstream csv_file(csv_path);
+        if (csv_file.is_open()) {
+            csv_file << "lookup_tf_ms,conversions_ms,clustering_fuse_ms,camera_only_depth_ms,render_hud_ms,total_ms\n";
+            for (const auto& stats : profile_history_) {
+                csv_file << stats.lookup_tf_ms << ","
+                         << stats.conversions_ms << ","
+                         << stats.clustering_fuse_ms << ","
+                         << stats.camera_only_depth_ms << ","
+                         << stats.render_hud_ms << ","
+                         << stats.total_ms << "\n";
+            }
+            csv_file.close();
+            RCLCPP_INFO(logger_, "Successfully wrote %zu profiling frames to '%s'.", profile_history_.size(), csv_path.c_str());
+        } else {
+            RCLCPP_ERROR(logger_, "Failed to open '%s' for writing performance profiling.", csv_path.c_str());
+        }
+    }
 }
 
 bool FusionPipeline::process(
@@ -131,6 +153,8 @@ bool FusionPipeline::process(
     std::string lidar_frame = lidar_msg->header.frame_id;
     if (lidar_frame.empty()) lidar_frame = "hesai_40";
 
+    // --- Section 1: Dynamic TF Lookup ---
+    auto t_tf_start = std::chrono::high_resolution_clock::now();
     Eigen::Matrix4d T_lidar_to_camera_opt = tf_manager_->lookupTransformDynamic(
         camera_frame,
         lidar_frame,
@@ -139,7 +163,11 @@ bool FusionPipeline::process(
         config_.vio_latency_ms,
         logger_
     );
+    auto t_tf_end = std::chrono::high_resolution_clock::now();
+    double tf_duration = std::chrono::duration<double, std::milli>(t_tf_end - t_tf_start).count();
 
+    // --- Section 2: Conversions and Format Packaging ---
+    auto t_conv_start = std::chrono::high_resolution_clock::now();
     pcl::PointCloud<pcl::PointXYZI>::Ptr deskewed_scan(new pcl::PointCloud<pcl::PointXYZI>);
     pcl::fromROSMsg(*lidar_msg, *deskewed_scan);
 
@@ -195,11 +223,14 @@ bool FusionPipeline::process(
             }
         }
     }
+    auto t_conv_end = std::chrono::high_resolution_clock::now();
+    double conv_duration = std::chrono::duration<double, std::milli>(t_conv_end - t_conv_start).count();
 
+    // --- Section 3: LiDAR Clustering & Consensus Voting ---
+    auto t_fuse_start = std::chrono::high_resolution_clock::now();
     int cones_in_fov = 0;
     std::vector<bool> label_has_lidar;
 
-    // Delegate classification, uniqueness, overlap constraints, and height upgrades to fuseClusters
     fusion_engine_->fuseClusters(
         deskewed_cones,
         cluster_indices,
@@ -217,10 +248,13 @@ bool FusionPipeline::process(
         label_has_lidar,
         cones_in_fov
     );
+    auto t_fuse_end = std::chrono::high_resolution_clock::now();
+    double fuse_duration = std::chrono::duration<double, std::milli>(t_fuse_end - t_fuse_start).count();
 
+    // --- Section 4: Camera-Only Depth Estimation ---
+    auto t_cam_start = std::chrono::high_resolution_clock::now();
     std::map<uint8_t, int> cam_cone_counts;
 
-    // Run unconditionally so camera-only cones are always populated and published
     fusion_engine_->estimateCameraOnlyConeDepths(
         mask_canvas,
         labels,
@@ -240,7 +274,11 @@ bool FusionPipeline::process(
         out_camera_only_detections,
         cam_cone_counts
     );
+    auto t_cam_end = std::chrono::high_resolution_clock::now();
+    double cam_duration = std::chrono::duration<double, std::milli>(t_cam_end - t_cam_start).count();
 
+    // --- Section 5: HUD Render & Enqueue ---
+    auto t_render_start = std::chrono::high_resolution_clock::now();
     if (process_render && out_render_ok && !out_debug_frame.empty() && !mask_canvas.empty()) {
         visualizer_hud_->renderHUD(
             out_debug_frame,
@@ -263,9 +301,21 @@ bool FusionPipeline::process(
     if (process_render && config_.write_video && out_render_ok && !out_debug_frame.empty()) {
         visualizer_hud_->queueFrame(out_debug_frame);
     }
+    auto t_render_end = std::chrono::high_resolution_clock::now();
+    double render_duration = std::chrono::duration<double, std::milli>(t_render_end - t_render_start).count();
 
     auto end_time = std::chrono::high_resolution_clock::now();
     out_elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+
+    // Store profiling statistics for this frame
+    ProfileStats stats_profile;
+    stats_profile.lookup_tf_ms = tf_duration;
+    stats_profile.conversions_ms = conv_duration;
+    stats_profile.clustering_fuse_ms = fuse_duration;
+    stats_profile.camera_only_depth_ms = cam_duration;
+    stats_profile.render_hud_ms = render_duration;
+    stats_profile.total_ms = out_elapsed_ms;
+    profile_history_.push_back(stats_profile);
 
     size_t fused_count = 0;
     for (const auto& det : out_final_detections) {

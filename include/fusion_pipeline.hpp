@@ -21,6 +21,19 @@
 namespace fs_fusion {
 
 /**
+ * @struct ProfileStats
+ * @brief Time profiling statistics for each major stage of the fusion pipeline.
+ */
+struct ProfileStats {
+    double lookup_tf_ms{0.0};
+    double conversions_ms{0.0};
+    double clustering_fuse_ms{0.0};
+    double camera_only_depth_ms{0.0};
+    double render_hud_ms{0.0};
+    double total_ms{0.0};
+};
+
+/**
  * @class FusionPipeline
  * @brief Facade class that encapsulates all core processing, motion compensation,
  *        extrinsic transformation, consensus voting, and HUD debug visualization.
@@ -77,6 +90,7 @@ private:
     std::unique_ptr<TransformManager> tf_manager_;
     std::unique_ptr<FusionEngine> fusion_engine_;
     std::unique_ptr<VisualizerHUD> visualizer_hud_;
+    std::vector<ProfileStats> profile_history_;
 };
 
 } // namespace fs_fusion

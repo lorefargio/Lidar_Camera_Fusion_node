@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <string>
+#include <utility>
 
 namespace fs_fusion {
 
