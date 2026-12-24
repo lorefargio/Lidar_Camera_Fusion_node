@@ -1,341 +1,167 @@
 #include "fusion_pipeline.hpp"
-#include <pcl_conversions/pcl_conversions.h>
+
 #include <cv_bridge/cv_bridge.h>
+#include <pcl_conversions/pcl_conversions.h>
+
 #include <chrono>
-#include <fstream>
+#include <cmath>
+#include <map>
 
 namespace fs_fusion {
 
-FusionPipeline::FusionPipeline(
-    const PipelineConfig& config,
-    const std::vector<double>& extrinsic_rotation,
-    const std::vector<double>& extrinsic_translation,
-    const rclcpp::Logger& logger,
-    const rclcpp::Clock::SharedPtr& clock)
-    : config_(config), logger_(logger), clock_(clock) {
-    
-    clock_aligner_ = std::make_unique<ClockAligner>();
-    data_cache_ = std::make_unique<DataCache>();
-    tf_manager_ = std::make_unique<TransformManager>(
-        clock_,
-        extrinsic_rotation,
-        extrinsic_translation,
-        config_.roll_adj,
-        config_.pitch_adj,
-        config_.yaw_adj
-    );
-    fusion_engine_ = std::make_unique<FusionEngine>();
-    visualizer_hud_ = std::make_unique<VisualizerHUD>(
-        logger_,
-        config_.write_video,
-        config_.video_output_path,
-        config_.video_fps,
-        config_.point_size,
-        config_.max_depth
-    );
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+double msSince(SteadyClock::time_point& start) {
+    const auto now = SteadyClock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+    start = now;
+    return ms;
 }
 
-void FusionPipeline::addRawImage(uint64_t ts, const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
-    data_cache_->addRawImage(ts, msg);
+template <typename Msg>
+int64_t stampOf(const Msg& msg) {
+    return static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL + msg->header.stamp.nanosec;
 }
 
-void FusionPipeline::addCameraMask(uint64_t ts, const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
-    data_cache_->addCameraMask(ts, msg);
-}
-
-void FusionPipeline::addConePoints(uint64_t ts, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
-    data_cache_->addConePoints(ts, msg);
-}
-
-sensor_msgs::msg::PointCloud2::ConstSharedPtr FusionPipeline::matchConePoints(uint64_t ts) {
-    return data_cache_->matchConePoints(ts);
-}
-
-sensor_msgs::msg::Image::ConstSharedPtr FusionPipeline::matchCameraMask(uint64_t ts, int64_t tolerance) {
-    return data_cache_->matchCameraMask(ts, tolerance);
-}
-
-void FusionPipeline::injectStaticTFs(const rclcpp::Time& time) {
-    tf_manager_->injectStaticTFs(time);
-}
-
-void FusionPipeline::injectStaticTFs(const builtin_interfaces::msg::Time& stamp, const std::string& frame_id) {
-    tf_manager_->injectStaticTFs(stamp, frame_id);
-}
-
-void FusionPipeline::shutdown() {
-    if (visualizer_hud_) {
-        visualizer_hud_->shutdown();
+/// The LiDAR node writes the cone number, starting from 1, in the intensity.
+std::vector<std::vector<int>> groupByCone(const FusionEngine::Cloud& cloud) {
+    std::map<int, std::vector<int>> groups;
+    for (size_t i = 0; i < cloud.size(); ++i) {
+        const int cone = static_cast<int>(std::lround(cloud.points[i].intensity));
+        if (cone > 0) groups[cone].push_back(static_cast<int>(i));
     }
+    std::vector<std::vector<int>> clusters;
+    clusters.reserve(groups.size());
+    for (auto& [cone, indices] : groups) clusters.push_back(std::move(indices));
+    return clusters;
+}
 
-    if (tf_manager_) {
-        uint64_t success = tf_manager_->getSuccessCount();
-        uint64_t fallback = tf_manager_->getFallbackCount();
-        uint64_t total = success + fallback;
-        double ratio = (total > 0) ? (static_cast<double>(success) / total * 100.0) : 0.0;
-        
-        RCLCPP_INFO(logger_, "=================== VIO COMPENSATOR STATISTICS ===================");
-        RCLCPP_INFO(logger_, "  - VIO Alignment Successes    : %lu / %lu (%.2f %%)", success, total, ratio);
-        RCLCPP_INFO(logger_, "==================================================================");
-    }
+} // namespace
 
-    // Write performance profile history to a CSV file
-    if (!profile_history_.empty()) {
-        std::string csv_path = "fusion_performance_profile.csv";
-        std::ofstream csv_file(csv_path);
-        if (csv_file.is_open()) {
-            csv_file << "lookup_tf_ms,conversions_ms,clustering_fuse_ms,camera_only_depth_ms,render_hud_ms,total_ms\n";
-            for (const auto& stats : profile_history_) {
-                csv_file << stats.lookup_tf_ms << ","
-                         << stats.conversions_ms << ","
-                         << stats.clustering_fuse_ms << ","
-                         << stats.camera_only_depth_ms << ","
-                         << stats.render_hud_ms << ","
-                         << stats.total_ms << "\n";
-            }
-            csv_file.close();
-            RCLCPP_INFO(logger_, "Successfully wrote %zu profiling frames to '%s'.", profile_history_.size(), csv_path.c_str());
-        } else {
-            RCLCPP_ERROR(logger_, "Failed to open '%s' for writing performance profiling.", csv_path.c_str());
-        }
+FusionPipeline::FusionPipeline(const PipelineConfig& config, const rclcpp::Logger& logger, const rclcpp::Clock::SharedPtr& clock)
+    : config_(config), logger_(logger), clock_(clock), transforms_(clock, config), engine_(config), hud_(logger, config) {}
+
+FusionPipeline::~FusionPipeline() {
+    if (statistics_.scans() == 0) return;
+    RCLCPP_INFO(logger_, "%s\n  Motion compensation: %zu exact, %zu with late odometry, %zu without odometry",
+                statistics_.summary().c_str(), exact_, delayed_, uncompensated_);
+    if (!config_.profile_path.empty() && !statistics_.saveCsv(config_.profile_path)) {
+        RCLCPP_ERROR(logger_, "Cannot write %s", config_.profile_path.c_str());
     }
 }
 
-bool FusionPipeline::process(
-    const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const Eigen::Matrix<double, 3, 4>& P_rect,
-    std::vector<ConeDetection>& out_final_detections,
-    std::vector<ConeDetection>& out_camera_only_detections,
-    cv::Mat& out_debug_frame,
-    bool& out_render_ok,
-    sensor_msgs::msg::Image::ConstSharedPtr& out_raw_img_msg,
-    double& out_elapsed_ms,
-    double& out_fused_percentage,
-    int& out_cones_in_fov) {
+void FusionPipeline::handleRestart(bool restarted) {
+    if (!restarted) return;
+    RCLCPP_WARN(logger_, "The time went back: clearing the caches.");
+    images_.clear();
+    semantic_masks_.clear();
+    instance_masks_.clear();
+    cone_points_.clear();
+    obstacles_.clear();
+    transforms_.clear();
+    last_stamp_ns_ = 0;
+}
 
-    auto start_time = std::chrono::high_resolution_clock::now();
-    out_final_detections.clear();
-    out_camera_only_detections.clear();
-    out_render_ok = true;
-    out_raw_img_msg = nullptr;
+void FusionPipeline::addImage(const Image& msg) { images_.add(stampOf(msg), msg); }
+void FusionPipeline::addSemanticMask(const Image& msg) { semantic_masks_.add(stampOf(msg), msg); }
+void FusionPipeline::addInstanceMask(const Image& msg) { instance_masks_.add(stampOf(msg), msg); }
 
-    const bool do_render = config_.write_video || out_debug_frame.cols > 0;
+std::optional<FusionPipeline::Output> FusionPipeline::addConePoints(const Cloud& msg, const std::optional<CameraModel>& camera, bool render) {
+    const bool restarted = cone_points_.add(stampOf(msg), msg);
+    handleRestart(restarted);
+    if (restarted) cone_points_.add(stampOf(msg), msg);
+    return tryFuse(stampOf(msg), camera, render);
+}
 
-    uint64_t t_lidar_ns = lidar_msg->header.stamp.sec * 1000000000ULL + lidar_msg->header.stamp.nanosec;
+std::optional<FusionPipeline::Output> FusionPipeline::addObstacles(const Cloud& msg, const std::optional<CameraModel>& camera, bool render) {
+    const bool restarted = obstacles_.add(stampOf(msg), msg);
+    handleRestart(restarted);
+    if (restarted) obstacles_.add(stampOf(msg), msg);
+    return tryFuse(stampOf(msg), camera, render);
+}
 
-    int64_t timeshift_ns_val = static_cast<int64_t>(config_.timeshift_ms * 1e6);
-    uint64_t t_lidar_aligned = static_cast<uint64_t>(static_cast<int64_t>(t_lidar_ns) + timeshift_ns_val);
-
-    static constexpr int64_t kMatchWindowNs = 500000000LL;
-    out_raw_img_msg = data_cache_->matchRawImage(t_lidar_aligned, kMatchWindowNs);
-    auto cone_points_msg = data_cache_->matchConePoints(t_lidar_ns);
-
-    if (!cone_points_msg) {
-        RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000, "Cone points scan missing from cache. Skipping...");
-        return false;
+cv::Mat FusionPipeline::wrapMask(const Image& msg) const {
+    if (!msg) return {};
+    if (msg->encoding != "mono8" || msg->width == 0 || msg->height == 0 || msg->step < msg->width ||
+        msg->data.size() < static_cast<size_t>(msg->step) * msg->height) {
+        RCLCPP_ERROR_THROTTLE(logger_, *clock_, 2000, "Invalid mask: %s %ux%u, step %u, %zu bytes",
+                              msg->encoding.c_str(), msg->width, msg->height, msg->step, msg->data.size());
+        return {};
     }
+    return cv::Mat(static_cast<int>(msg->height), static_cast<int>(msg->width), CV_8UC1, const_cast<uint8_t*>(msg->data.data()), msg->step);
+}
 
-    bool process_render = do_render;
-    if (process_render && !out_raw_img_msg) {
-        RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
-            "No raw camera frame within match window of LiDAR ts (%.6f s). Skipping render.",
-            t_lidar_aligned / 1e9);
-        process_render = false;
+std::optional<FusionPipeline::Output> FusionPipeline::tryFuse(int64_t stamp_ns, const std::optional<CameraModel>& camera, bool render) {
+    const Cloud cone_msg = cone_points_.closest(stamp_ns, 0);
+    const Cloud obstacle_msg = obstacles_.closest(stamp_ns, 0);
+    if (!cone_msg || !obstacle_msg || stamp_ns == last_stamp_ns_) return std::nullopt;
+    last_stamp_ns_ = stamp_ns;
+
+    Output out;
+    out.header = cone_msg->header;
+    StageTimes times;
+    auto clock = SteadyClock::now();
+
+    // Scan time in the clock of the camera
+    const int64_t scan_ns = stamp_ns + static_cast<int64_t>(config_.timeshift_ms * 1e6);
+    const Image mask_msg = semantic_masks_.closest(scan_ns, static_cast<int64_t>(config_.mask_window_ms * 1e6));
+    const cv::Mat semantic = wrapMask(mask_msg);
+
+    FusionEngine::Cloud cone_points, obstacles;
+    pcl::fromROSMsg(*cone_msg, cone_points);
+    pcl::fromROSMsg(*obstacle_msg, obstacles);
+    const auto clusters = groupByCone(cone_points);
+
+    if (semantic.empty() || !camera) {
+        // The position of the cones is still useful without their colour
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000, "%s: publishing the LiDAR cones without class.",
+                             camera ? "No camera mask close to the scan" : "No CameraInfo yet");
+        out.result = engine_.fuse(cone_points, clusters, obstacles, MaskSegmentation{}, Eigen::Isometry3d::Identity(), CameraModel{});
+        return out;
     }
+    times.conversions = msSince(clock);
 
-    if (config_.fallback_static_tf) {
-        tf_manager_->injectStaticTFs(lidar_msg->header.stamp, lidar_msg->header.frame_id);
+    const std::string frame = mask_msg->header.frame_id.empty() ? config_.camera_optical_frame : mask_msg->header.frame_id;
+    const auto transform = transforms_.lookup(frame, mask_msg->header.stamp, rclcpp::Time(scan_ns, rclcpp::Time(mask_msg->header.stamp).get_clock_type()));
+    switch (transform.motion) {
+        case TransformManager::Motion::kExact: ++exact_; break;
+        case TransformManager::Motion::kDelayed: ++delayed_; break;
+        case TransformManager::Motion::kNone:
+            ++uncompensated_;
+            RCLCPP_WARN_THROTTLE(logger_, *clock_, 5000, "No odometry in TF: the motion between scan and image is not compensated.");
+            break;
     }
+    times.tf = msSince(clock);
 
-    std::string camera_frame = camera_msg->header.frame_id;
-    if (camera_frame.empty()) camera_frame = "zed_left_camera_frame_optical";
-    std::string lidar_frame = lidar_msg->header.frame_id;
-    if (lidar_frame.empty()) lidar_frame = "hesai_40";
+    const int64_t mask_ns = stampOf(mask_msg);
+    const MaskSegmentation mask = engine_.segment(semantic, wrapMask(instance_masks_.closest(mask_ns, 0)));
+    out.result = engine_.fuse(cone_points, clusters, obstacles, mask, transform.T_camera_lidar, *camera);
+    times.fusion = msSince(clock);
 
-    // --- Section 1: Dynamic TF Lookup ---
-    auto t_tf_start = std::chrono::high_resolution_clock::now();
-    Eigen::Matrix4d T_lidar_to_camera_opt = tf_manager_->lookupTransformDynamic(
-        camera_frame,
-        lidar_frame,
-        camera_msg->header.stamp,
-        lidar_msg->header.stamp,
-        config_.vio_latency_ms,
-        logger_
-    );
-    auto t_tf_end = std::chrono::high_resolution_clock::now();
-    double tf_duration = std::chrono::duration<double, std::milli>(t_tf_end - t_tf_start).count();
-
-    // --- Section 2: Conversions and Format Packaging ---
-    auto t_conv_start = std::chrono::high_resolution_clock::now();
-    pcl::PointCloud<pcl::PointXYZI>::Ptr deskewed_scan(new pcl::PointCloud<pcl::PointXYZI>);
-    pcl::fromROSMsg(*lidar_msg, *deskewed_scan);
-
-    pcl::PointCloud<pcl::PointXYZI>::Ptr deskewed_cones(new pcl::PointCloud<pcl::PointXYZI>);
-    pcl::fromROSMsg(*cone_points_msg, *deskewed_cones);
-
-    int w_frame = camera_msg->width;
-    int h_frame = camera_msg->height;
-
-    cv::Mat mask_canvas;
-    try {
-        mask_canvas = cv::Mat(camera_msg->height, camera_msg->width, CV_8UC1, const_cast<uint8_t*>(&camera_msg->data[0]));
-    } catch (const std::exception& e) {
-        RCLCPP_ERROR(logger_, "Failed to wrap mask canvas in FusionPipeline::process: %s", e.what());
-        return false;
-    }
-
-    cv::Mat binary_mask;
-    cv::threshold(mask_canvas, binary_mask, 0, 255, cv::THRESH_BINARY);
-    cv::Mat labels, stats, centroids_cc;
-    int num_labels = cv::connectedComponentsWithStats(binary_mask, labels, stats, centroids_cc);
-
-    cv::Mat z_buffer;
-
-    if (process_render && out_raw_img_msg) {
-        cv_bridge::CvImagePtr cv_img_ptr;
-        try {
-            cv_img_ptr = cv_bridge::toCvCopy(*out_raw_img_msg, "bgr8");
-            out_debug_frame = cv_img_ptr->image;
-            h_frame = out_debug_frame.rows;
-            w_frame = out_debug_frame.cols;
-        } catch (cv_bridge::Exception& e) {
-            RCLCPP_ERROR(logger_, "CvBridge BGR conversion: %s", e.what());
-            out_render_ok = false;
-        }
-    }
-
-    std::vector<pcl::PointIndices> cluster_indices;
-    {
-        std::map<int, pcl::PointIndices> cluster_map;
-        int n_pts = static_cast<int>(deskewed_cones->points.size());
-        for (int i = 0; i < n_pts; ++i) {
-            int cone_id = static_cast<int>(std::round(deskewed_cones->points[i].intensity));
-            if (cone_id > 0) {
-                cluster_map[cone_id].indices.push_back(i);
+    if (render || config_.write_video) {
+        // The image the mask was computed from, not the one closest to the scan
+        const Image image_msg = images_.closest(mask_ns, 5000000);
+        if (image_msg) {
+            try {
+                out.debug_image = cv_bridge::toCvCopy(*image_msg, "bgr8")->image;
+                out.image_header = image_msg->header;
+                hud_.render(out.debug_image, mask, obstacles, out.result, transform, *camera);
+                if (config_.write_video) hud_.queueFrame(out.debug_image);
+            } catch (const cv_bridge::Exception& e) {
+                RCLCPP_ERROR_THROTTLE(logger_, *clock_, 2000, "Debug image: %s", e.what());
+                out.debug_image.release();
             }
         }
-        
-        cluster_indices.reserve(cluster_map.size());
-        for (auto const& [cone_id, indices] : cluster_map) {
-            if (indices.indices.size() >= 3) {
-                cluster_indices.push_back(indices);
-            }
-        }
-    }
-    auto t_conv_end = std::chrono::high_resolution_clock::now();
-    double conv_duration = std::chrono::duration<double, std::milli>(t_conv_end - t_conv_start).count();
-
-    // --- Section 3: LiDAR Clustering & Consensus Voting ---
-    auto t_fuse_start = std::chrono::high_resolution_clock::now();
-    int cones_in_fov = 0;
-    std::vector<bool> label_has_lidar;
-
-    fusion_engine_->fuseClusters(
-        deskewed_cones,
-        cluster_indices,
-        camera_msg,
-        labels,
-        stats,
-        centroids_cc,
-        num_labels,
-        T_lidar_to_camera_opt,
-        P_rect,
-        w_frame,
-        h_frame,
-        logger_,
-        out_final_detections,
-        label_has_lidar,
-        cones_in_fov
-    );
-    auto t_fuse_end = std::chrono::high_resolution_clock::now();
-    double fuse_duration = std::chrono::duration<double, std::milli>(t_fuse_end - t_fuse_start).count();
-
-    // --- Section 4: Camera-Only Depth Estimation ---
-    auto t_cam_start = std::chrono::high_resolution_clock::now();
-    std::map<uint8_t, int> cam_cone_counts;
-
-    fusion_engine_->estimateCameraOnlyConeDepths(
-        mask_canvas,
-        labels,
-        stats,
-        centroids_cc,
-        num_labels,
-        label_has_lidar,
-        deskewed_scan,
-        T_lidar_to_camera_opt,
-        P_rect,
-        w_frame,
-        h_frame,
-        config_.max_depth,
-        config_.camera_depth_clustering_tol,
-        config_.camera_depth_coherence_tol,
-        z_buffer,
-        out_camera_only_detections,
-        cam_cone_counts
-    );
-    auto t_cam_end = std::chrono::high_resolution_clock::now();
-    double cam_duration = std::chrono::duration<double, std::milli>(t_cam_end - t_cam_start).count();
-
-    // --- Section 5: HUD Render & Enqueue ---
-    auto t_render_start = std::chrono::high_resolution_clock::now();
-    if (process_render && out_render_ok && !out_debug_frame.empty() && !mask_canvas.empty()) {
-        visualizer_hud_->renderHUD(
-            out_debug_frame,
-            mask_canvas,
-            deskewed_scan,
-            deskewed_cones,
-            out_final_detections,
-            out_camera_only_detections,
-            T_lidar_to_camera_opt,
-            P_rect,
-            Eigen::Vector3d::Zero(),
-            z_buffer,
-            tf_manager_->getLastLookupSuccess(),
-            tf_manager_->getLastLinearComp(),
-            tf_manager_->getLastAngularComp(),
-            tf_manager_->getEstimatedVioLatencyMs()
-        );
+        times.render = msSince(clock);
     }
 
-    if (process_render && config_.write_video && out_render_ok && !out_debug_frame.empty()) {
-        visualizer_hud_->queueFrame(out_debug_frame);
-    }
-    auto t_render_end = std::chrono::high_resolution_clock::now();
-    double render_duration = std::chrono::duration<double, std::milli>(t_render_end - t_render_start).count();
-
-    auto end_time = std::chrono::high_resolution_clock::now();
-    out_elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-
-    // Store profiling statistics for this frame
-    ProfileStats stats_profile;
-    stats_profile.lookup_tf_ms = tf_duration;
-    stats_profile.conversions_ms = conv_duration;
-    stats_profile.clustering_fuse_ms = fuse_duration;
-    stats_profile.camera_only_depth_ms = cam_duration;
-    stats_profile.render_hud_ms = render_duration;
-    stats_profile.total_ms = out_elapsed_ms;
-    profile_history_.push_back(stats_profile);
-
-    size_t fused_count = 0;
-    for (const auto& det : out_final_detections) {
-        if (det.class_id > 0) {
-            fused_count++;
-        }
-    }
-
-    double fused_percentage = (cones_in_fov > 0)
-        ? (static_cast<double>(fused_count) / cones_in_fov * 100.0)
-        : 0.0;
-
-    RCLCPP_INFO(logger_,
-        "FUSED: %zu | CAM-ONLY: %zu | FOV FUSED RATIO: %.1f%% | LATENCY: %.2f ms | FOV CONES: %d",
-        fused_count, out_camera_only_detections.size(),
-        fused_percentage, out_elapsed_ms, cones_in_fov);
-
-    out_fused_percentage = fused_percentage;
-    out_cones_in_fov = cones_in_fov;
-    return true;
+    statistics_.add(out.result, times);
+    RCLCPP_INFO_THROTTLE(logger_, *clock_, 1000, "In view: %d fused, %d camera-only, %d LiDAR-only | %.2f ms (+%.2f ms rendering)",
+                         out.result.count(ConeSource::kFused), out.result.count(ConeSource::kCameraOnly),
+                         out.result.count(ConeSource::kLidarOnly), times.total() - times.render, times.render);
+    return out;
 }
 
 } // namespace fs_fusion

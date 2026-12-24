@@ -2,28 +2,36 @@
 #define LIDAR_CAMERA_FUSION_NODE_PIPELINE_CONFIG_HPP_
 
 #include <string>
+#include <vector>
 
 namespace fs_fusion {
 
-/**
- * @struct PipelineConfig
- * @brief Parameters for configuring the Lidar-Camera Fusion Pipeline.
- */
+/// Parameters of the fusion. See config/fusion.yaml for the description of each one.
 struct PipelineConfig {
-    double roll_adj{0.0};
-    double pitch_adj{0.0};
-    double yaw_adj{0.0};
+    std::vector<double> extrinsic_rotation;
+    std::vector<double> extrinsic_translation;
+    double roll{0.0};
+    double pitch{0.0};
+    double yaw{0.0};
+
     double timeshift_ms{0.0};
-    double vio_latency_ms{33.0};
-    double max_depth{20.0};
-    int point_size{1};
-    bool write_video{false};
-    std::string video_output_path{"fused_deskewed_hud.mp4"};
-    bool use_deskewing{true};
+    double mask_window_ms{60.0};
+    double tf_timeout_ms{30.0};
     bool fallback_static_tf{true};
-    double video_fps{10.0};
+    std::string camera_optical_frame{"zed_left_camera_frame_optical"};
+
+    double max_depth{20.0};
+    double min_overlap{0.6};
+    int min_mask_area{15};
+    double merge_distance{0.5};
     double camera_depth_clustering_tol{0.6};
     double camera_depth_coherence_tol{0.2};
+
+    bool write_video{false};
+    std::string video_output_path{"fused_deskewed_hud.mp4"};
+    double video_fps{10.0};
+    int point_size{1};
+    std::string profile_path;
 };
 
 } // namespace fs_fusion

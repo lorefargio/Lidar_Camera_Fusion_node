@@ -1,0 +1,33 @@
+# Default parameters of the fusion node. Every key is also a launch argument, e.g. timeshift_ms:=12.0
+# The extrinsics are in lidar_camera_calibration/config/extrinsics.yaml.
+/**:
+  ros__parameters:
+    image_topic: /zed/zed_node/rgb/color/rect/image          # only for the debug image and the video
+    camera_info_topic: /zed/zed_node/rgb/color/rect/camera_info
+    camera_optical_frame: zed_left_camera_frame_optical      # used if the masks have no frame_id
+
+    # Manual correction on top of the extrinsics, about the LiDAR axes (deg). Keep at zero after a calibration.
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+
+    # Time
+    timeshift_ms: -15.0          # added to the LiDAR stamps to get the time of the camera; measured on the April bag
+    mask_window_ms: 60.0         # maximum time between scan and mask
+    tf_timeout_ms: 30.0          # maximum wait for the odometry
+    fallback_static_tf: true     # add the frames of the ZED 2i if /tf_static does not have them
+
+    # Association
+    min_overlap: 0.6             # fraction of the points of a cluster that must fall on a mask
+    min_mask_area: 15            # (px) smaller masks are ignored
+    merge_distance: 0.5          # (m) a camera-only cone this close to an unclassified cluster is the same cone
+    max_depth: 20.0              # (m) for the cones seen only by the camera
+    camera_depth_clustering_tol: 0.6   # (m) gap between two surfaces
+    camera_depth_coherence_tol: 0.2    # maximum relative difference between LiDAR depth and size of the cone
+
+    # Diagnostics
+    write_video: false
+    video_output_path: fused_deskewed_hud.mp4
+    video_fps: 10.0
+    point_size: 1
+    profile_path: ""             # CSV with the times of every scan, e.g. fusion_performance_profile.csv

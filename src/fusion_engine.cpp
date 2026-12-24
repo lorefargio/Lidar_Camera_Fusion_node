@@ -1,536 +1,269 @@
 #include "fusion_engine.hpp"
 
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+
 namespace fs_fusion {
 
-uint8_t FusionEngine::classifyCluster(
-    const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const std::vector<int>& indices,
-    const Eigen::Matrix4d& T_lidar_to_camera_opt,
-    const Eigen::Matrix<double, 3, 4>& P_rect,
-    int camera_width, int camera_height,
-    const rclcpp::Logger& logger) {
+namespace {
 
-    cv::Mat mask_canvas;
-    try {
-        mask_canvas = cv::Mat(camera_msg->height, camera_msg->width, CV_8UC1, const_cast<uint8_t*>(&camera_msg->data[0]));
-    } catch (const std::exception& e) {
-        RCLCPP_ERROR(logger, "Failed to wrap mask canvas in classifyCluster: %s", e.what());
-        return 0;
-    }
+constexpr float kBigOrangeMinHeight = 0.38f;  // (m) a standard cone is 0.325 m high, a big one 0.505 m
+constexpr double kTallestCone = 0.55;         // (m) with some margin
 
-    double scale_x = (camera_width > 0) ? (static_cast<double>(mask_canvas.cols) / camera_width) : 1.0;
-    double scale_y = (camera_height > 0) ? (static_cast<double>(mask_canvas.rows) / camera_height) : 1.0;
+double physicalHeight(uint8_t class_id) {
+    if (class_id == kBigOrange) return 0.505;
+    if (class_id == kKnockedOver) return 0.228;  // lying on its side: the width of the base
+    return 0.325;
+}
 
-    int points_inside_mask = 0;
-    std::map<uint8_t, int> votes;
-    float cluster_min_z = 9999.0f;
-    float cluster_max_z = -9999.0f;
-
-    for (int idx : indices) {
-        const auto& p = pcl_cloud->points[idx];
-        if (p.z < cluster_min_z) cluster_min_z = p.z;
-        if (p.z > cluster_max_z) cluster_max_z = p.z;
-
-        Eigen::Vector4d p_lidar(p.x, p.y, p.z, 1.0);
-        Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_lidar;
-        if (p_cam[2] < 0.1) continue;
-
-        Eigen::Vector3d p_2d = P_rect * p_cam;
-        int u = static_cast<int>(p_2d[0] / p_2d[2]);
-        int v = static_cast<int>(p_2d[1] / p_2d[2]);
-
-        int u_mask = static_cast<int>(u * scale_x);
-        int v_mask = static_cast<int>(v * scale_y);
-
-        if (u_mask >= 0 && u_mask < mask_canvas.cols &&
-            v_mask >= 0 && v_mask < mask_canvas.rows) {
-            uint8_t class_id = mask_canvas.at<uint8_t>(v_mask, u_mask);
-            if (class_id > 0) {
-                votes[class_id]++;
-                points_inside_mask++;
+/// Label at a pixel, or the closest one within 2 pixels to absorb small calibration errors.
+int labelNear(const cv::Mat& labels, int u, int v) {
+    if (u >= 0 && u < labels.cols && v >= 0 && v < labels.rows && labels.at<int>(v, u) > 0) return labels.at<int>(v, u);
+    int best = 0, best_distance = 9;
+    for (int y = std::max(0, v - 2); y <= std::min(labels.rows - 1, v + 2); ++y) {
+        for (int x = std::max(0, u - 2); x <= std::min(labels.cols - 1, u + 2); ++x) {
+            const int distance = (x - u) * (x - u) + (y - v) * (y - v);
+            if (distance < best_distance && labels.at<int>(y, x) > 0) {
+                best_distance = distance;
+                best = labels.at<int>(y, x);
             }
         }
     }
-
-    double overlap_ratio = static_cast<double>(points_inside_mask) / indices.size();
-    if (overlap_ratio < 0.60) {
-        return 0; // Fails overlap check
-    }
-
-    uint8_t best_class = 0;
-    int max_votes = 0;
-    for (auto const& [cls, count] : votes) {
-        if (count > max_votes) {
-            max_votes = count;
-            best_class = cls;
-        }
-    }
-
-    // Discriminate standard orange vs big orange using LiDAR physical dimensions
-    if (best_class == 3 || best_class == 4) {
-        float physical_height = cluster_max_z - cluster_min_z;
-        if (physical_height > 0.38f) {
-            best_class = 4; // Big Orange
-        } else {
-            best_class = 3; // Orange
-        }
-    }
-
-    return best_class;
+    return best;
 }
 
-void FusionEngine::fuseClusters(
-    const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_cones,
-    const std::vector<pcl::PointIndices>& cluster_indices,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const cv::Mat& labels,
-    const cv::Mat& stats,
-    const cv::Mat& centroids_cc,
-    int num_labels,
-    const Eigen::Matrix4d& T_lidar_to_camera_opt,
-    const Eigen::Matrix<double, 3, 4>& P_rect,
-    int camera_width, int camera_height,
-    const rclcpp::Logger& logger,
-    std::vector<ConeDetection>& out_final_detections,
-    std::vector<bool>& out_label_has_lidar,
-    int& out_fov_cones_count) {
+float horizontalDistance(const ConeDetection& a, const ConeDetection& b) {
+    return (a.position - b.position).head<2>().norm();
+}
 
-    out_final_detections.clear();
-    out_label_has_lidar.assign(num_labels, false);
-    out_fov_cones_count = 0;
+} // namespace
 
-    cv::Mat mask_canvas;
-    try {
-        mask_canvas = cv::Mat(camera_msg->height, camera_msg->width, CV_8UC1, const_cast<uint8_t*>(&camera_msg->data[0]));
-    } catch (const std::exception& e) {
-        RCLCPP_ERROR(logger, "Failed to wrap mask canvas in fuseClusters: %s", e.what());
-        return;
-    }
+int FusionResult::count(ConeSource source, bool only_in_fov) const {
+    return static_cast<int>(std::count_if(cones.begin(), cones.end(), [&](const ConeDetection& c) {
+        return c.source == source && (c.in_fov || !only_in_fov);
+    }));
+}
 
-    double scale_x = (camera_width > 0) ? (static_cast<double>(mask_canvas.cols) / camera_width) : 1.0;
-    double scale_y = (camera_height > 0) ? (static_cast<double>(mask_canvas.rows) / camera_height) : 1.0;
+MaskSegmentation FusionEngine::segment(const cv::Mat& semantic, const cv::Mat& instance) const {
+    MaskSegmentation out;
+    out.labels = cv::Mat::zeros(semantic.size(), CV_32S);
+    const bool instances = !instance.empty() && instance.size() == semantic.size();
 
-    int valid_camera_detections_count = 0;
-    for (int label = 1; label < num_labels; ++label) {
-        if (stats.at<int>(label, cv::CC_STAT_AREA) >= 15) {
-            valid_camera_detections_count++;
+    // 1. Raw labels: detections, or connected components of each class
+    cv::Mat raw = cv::Mat::zeros(semantic.size(), CV_32S);
+    int raw_count = 1;
+    if (instances) {
+        instance.convertTo(raw, CV_32S);
+        raw_count = 256;
+    } else {
+        double max_class = 0;
+        cv::minMaxLoc(semantic, nullptr, &max_class);
+        for (int class_id = 1; class_id <= static_cast<int>(max_class); ++class_id) {
+            cv::Mat components;
+            const cv::Mat of_class = semantic == class_id;
+            const int n = cv::connectedComponents(of_class, components);
+            components += raw_count - 1;
+            components.copyTo(raw, of_class);
+            raw_count += n - 1;
         }
     }
 
-    struct ClusterCandidate {
-        size_t cluster_idx;
-        Eigen::Vector4f centroid;
-        double depth;
-        int candidate_label;
-        float min_z;
-        float max_z;
-        bool in_fov;
+    // 2. One pass over the pixels for area, box, centroid and class votes
+    struct Accumulator {
+        int area = 0, left = INT_MAX, top = INT_MAX, right = -1, bottom = -1;
+        double sum_u = 0, sum_v = 0;
+        std::array<int, 256> votes{};
     };
-
-    std::vector<ClusterCandidate> candidates;
-    candidates.reserve(cluster_indices.size());
-
-    for (size_t i = 0; i < cluster_indices.size(); ++i) {
-        const auto& indices = cluster_indices[i];
-        Eigen::Vector4f centroid;
-        pcl::compute3DCentroid(*deskewed_cones, indices, centroid);
-
-        Eigen::Vector4d p_cent(centroid[0], centroid[1], centroid[2], 1.0);
-        Eigen::Vector4d p_cam_cent = T_lidar_to_camera_opt * p_cent;
-        double depth = p_cam_cent[2];
-
-        bool in_fov = (depth >= 0.1);
-        int u = 0, v = 0;
-        if (in_fov) {
-            Eigen::Vector3d p_2d = P_rect * p_cam_cent;
-            u = static_cast<int>(p_2d[0] / p_2d[2]);
-            v = static_cast<int>(p_2d[1] / p_2d[2]);
-            if (u < 0 || u >= camera_width || v < 0 || v >= camera_height) {
-                in_fov = false;
-            }
-        }
-
-        if (in_fov && valid_camera_detections_count == 0) {
-            // Discard LiDAR detection as a false positive in the camera FOV when camera sees 0 cones
-            continue;
-        }
-
-        if (in_fov) {
-            out_fov_cones_count++;
-        }
-
-        ClusterCandidate cand;
-        cand.cluster_idx = i;
-        cand.centroid = centroid;
-        cand.depth = depth;
-        cand.candidate_label = 0;
-        cand.min_z = 9999.0f;
-        cand.max_z = -9999.0f;
-        cand.in_fov = in_fov;
-
-        if (!in_fov) {
-            candidates.push_back(cand);
-            continue;
-        }
-
-        // Collect point heights and project to count overlap
-        int points_inside_mask = 0;
-        std::map<int, int> label_votes;
-
-        for (int idx : indices.indices) {
-            const auto& p = deskewed_cones->points[idx];
-            if (p.z < cand.min_z) cand.min_z = p.z;
-            if (p.z > cand.max_z) cand.max_z = p.z;
-
-            Eigen::Vector4d p_lidar(p.x, p.y, p.z, 1.0);
-            Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_lidar;
-            double depth = p_cam[2];
-            if (depth < 0.1) continue;
-
-            Eigen::Vector3d p_2d = P_rect * p_cam;
-            int uf = static_cast<int>(p_2d[0] / p_2d[2]);
-            int vf = static_cast<int>(p_2d[1] / p_2d[2]);
-
-            int u_mask = static_cast<int>(uf * scale_x);
-            int v_mask = static_cast<int>(vf * scale_y);
-
-            if (u_mask >= 0 && u_mask < labels.cols &&
-                v_mask >= 0 && v_mask < labels.rows) {
-                int label = labels.at<int>(v_mask, u_mask);
-
-                // If exact pixel is empty, search in a small 5x5 neighborhood (tolerance of +/- 2 pixels)
-                if (label == 0) {
-                    bool found = false;
-                    for (int dy = -2; dy <= 2 && !found; ++dy) {
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            if (dy == 0 && dx == 0) continue;
-                            int ny = v_mask + dy;
-                            int nx = u_mask + dx;
-                            if (nx >= 0 && nx < labels.cols && ny >= 0 && ny < labels.rows) {
-                                int nearby_label = labels.at<int>(ny, nx);
-                                if (nearby_label > 0 && nearby_label < num_labels) {
-                                    label = nearby_label;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (label > 0 && label < num_labels) {
-                    // Check if point depth is physically consistent with this component's height!
-                    double fy = P_rect(1, 1);
-                    double height_comp = stats.at<int>(label, cv::CC_STAT_HEIGHT) / scale_y;
-                    double max_allowed_z = (0.55 * fy) / height_comp + 2.0;
-
-                    if (depth <= max_allowed_z) {
-                        points_inside_mask++;
-                        label_votes[label]++;
-                    }
-                }
-            }
-        }
-
-        double overlap_ratio = static_cast<double>(points_inside_mask) / indices.indices.size();
-        if (overlap_ratio >= 0.60) {
-            int best_label = 0;
-            int max_v = 0;
-            for (const auto& [label, count] : label_votes) {
-                if (count > max_v) {
-                    max_v = count;
-                    best_label = label;
-                }
-            }
-            cand.candidate_label = best_label;
-        }
-
-        candidates.push_back(cand);
-    }
-
-    // Resolve Uniqueness Constraint: 1-to-1 association
-    // Group candidate indices by their matched label
-    std::map<int, std::vector<size_t>> label_to_candidates;
-    for (size_t k = 0; k < candidates.size(); ++k) {
-        if (candidates[k].candidate_label > 0) {
-            label_to_candidates[candidates[k].candidate_label].push_back(k);
+    std::vector<Accumulator> accumulators(raw_count);
+    for (int v = 0; v < raw.rows; ++v) {
+        const int* row = raw.ptr<int>(v);
+        const uint8_t* classes = semantic.ptr<uint8_t>(v);
+        for (int u = 0; u < raw.cols; ++u) {
+            if (row[u] == 0 || classes[u] == 0) continue;
+            Accumulator& a = accumulators[row[u]];
+            ++a.area;
+            a.left = std::min(a.left, u);
+            a.right = std::max(a.right, u);
+            a.top = std::min(a.top, v);
+            a.bottom = v;
+            a.sum_u += u;
+            a.sum_v += v;
+            ++a.votes[classes[u]];
         }
     }
 
-    for (const auto& [label, cand_indices] : label_to_candidates) {
-        if (cand_indices.size() > 1) {
-            // Find candidate with minimum depth (closest cluster)
-            size_t best_k = cand_indices[0];
-            double min_d = candidates[best_k].depth;
-            for (size_t idx : cand_indices) {
-                if (candidates[idx].depth < min_d) {
-                    min_d = candidates[idx].depth;
-                    best_k = idx;
-                }
-            }
-            // Invalidate others
-            for (size_t idx : cand_indices) {
-                if (idx != best_k) {
-                    candidates[idx].candidate_label = 0;
-                }
-            }
+    // 3. Keep the objects that are large enough
+    std::vector<int> remap(raw_count, 0);
+    for (int i = 1; i < raw_count; ++i) {
+        const Accumulator& a = accumulators[i];
+        if (a.area < config_.min_mask_area) continue;
+        MaskObject object;
+        object.class_id = static_cast<uint8_t>(std::max_element(a.votes.begin(), a.votes.end()) - a.votes.begin());
+        object.area = a.area;
+        object.box = cv::Rect(a.left, a.top, a.right - a.left + 1, a.bottom - a.top + 1);
+        object.centroid = cv::Point2d(a.sum_u / a.area, a.sum_v / a.area);
+        remap[i] = static_cast<int>(out.objects.size());
+        out.objects.push_back(object);
+    }
+    for (int v = 0; v < raw.rows; ++v) {
+        const int* from = raw.ptr<int>(v);
+        const uint8_t* classes = semantic.ptr<uint8_t>(v);
+        int* to = out.labels.ptr<int>(v);
+        for (int u = 0; u < raw.cols; ++u) {
+            if (from[u] != 0 && classes[u] != 0) to[u] = remap[from[u]];
         }
     }
-
-    // Finalize classification and populate outputs
-    for (const auto& cand : candidates) {
-        ConeDetection det;
-        det.x = cand.centroid[0];
-        det.y = cand.centroid[1];
-        det.z = cand.centroid[2];
-        det.confidence = 1.0f;
-        det.class_id = 0; // Default: unclassified
-
-        if (cand.candidate_label > 0) {
-            int label = cand.candidate_label;
-            int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
-            int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
-            uint8_t class_val = 0;
-
-            if (cx_m >= 0 && cx_m < mask_canvas.cols &&
-                cy_m >= 0 && cy_m < mask_canvas.rows) {
-                class_val = mask_canvas.at<uint8_t>(cy_m, cx_m);
-            }
-            if (class_val == 0) {
-                std::map<uint8_t, int> class_votes;
-                for (int v = 0; v < mask_canvas.rows; ++v) {
-                    for (int u = 0; u < mask_canvas.cols; ++u) {
-                        if (labels.at<int>(v, u) == label) {
-                            uint8_t val = mask_canvas.at<uint8_t>(v, u);
-                            if (val > 0) class_votes[val]++;
-                        }
-                    }
-                }
-                int max_votes = 0;
-                for (const auto& [cls, count] : class_votes) {
-                    if (count > max_votes) {
-                        max_votes = count;
-                        class_val = cls;
-                    }
-                }
-            }
-
-            if (class_val == 3 || class_val == 4) {
-                float physical_height = cand.max_z - cand.min_z;
-                if (physical_height > 0.38f) {
-                    class_val = 4; // Big Orange
-                } else {
-                    class_val = 3; // Orange
-                }
-            }
-
-            if (class_val > 0) {
-                det.class_id = class_val;
-                out_label_has_lidar[label] = true;
-            }
-        }
-
-        out_final_detections.push_back(det);
-    }
+    return out;
 }
 
-void FusionEngine::estimateCameraOnlyConeDepths(
-    const cv::Mat& mask_canvas,
-    const cv::Mat& labels,
-    const cv::Mat& stats,
-    const cv::Mat& centroids_cc,
-    int num_labels,
-    const std::vector<bool>& label_has_lidar,
-    const pcl::PointCloud<pcl::PointXYZI>::Ptr& deskewed_scan,
-    const Eigen::Matrix4d& T_lidar_to_camera_opt,
-    const Eigen::Matrix<double, 3, 4>& P_rect,
-    int camera_width, int camera_height,
-    double max_depth,
-    double camera_depth_clustering_tol,
-    double camera_depth_coherence_tol,
-    cv::Mat& z_buffer_out,
-    std::vector<ConeDetection>& out_camera_only_cones,
-    std::map<uint8_t, int>& out_cone_counts) {
+FusionEngine::Match FusionEngine::matchCluster(const Cloud& cloud, const std::vector<int>& indices, const MaskSegmentation& mask,
+                                               const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const {
+    const double scale_x = static_cast<double>(mask.labels.cols) / camera.width;
+    const double scale_y = static_cast<double>(mask.labels.rows) / camera.height;
 
-    out_camera_only_cones.clear();
-    out_cone_counts.clear();
+    Match match;
+    std::map<int, int> votes;
+    float low = std::numeric_limits<float>::max(), high = -low;
+    for (int i : indices) {
+        const auto& point = cloud.points[i];
+        low = std::min(low, point.z);
+        high = std::max(high, point.z);
+        const Eigen::Vector3d p = T_camera_lidar * point.getVector3fMap().cast<double>();
+        match.depth += p.z() / static_cast<double>(indices.size());
+        Eigen::Vector2d uv;
+        if (!camera.project(p, uv)) continue;
+        const int label = labelNear(mask.labels, static_cast<int>(uv.x() * scale_x), static_cast<int>(uv.y() * scale_y));
+        if (label == 0) continue;
+        // A cone cannot look taller than the tallest one at that distance: the point is in the background
+        const double pixel_height = mask.objects[label].box.height / scale_y;
+        if (p.z() <= kTallestCone * camera.P(1, 1) / pixel_height + 2.0) ++votes[label];
+    }
+    match.height = high - low;
 
-    double scale_x = (camera_width > 0) ? (static_cast<double>(mask_canvas.cols) / camera_width) : 1.0;
-    double scale_y = (camera_height > 0) ? (static_cast<double>(mask_canvas.rows) / camera_height) : 1.0;
-
-    // Fill Z-Buffer with raw points
-    cv::Mat z_buffer(camera_height, camera_width, CV_32F, cv::Scalar(std::numeric_limits<float>::infinity()));
-    int n_pts = static_cast<int>(deskewed_scan->points.size());
-    
-    for (int i = 0; i < n_pts; ++i) {
-        const auto& p = deskewed_scan->points[i];
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-
-        Eigen::Vector4d p_l(p.x, p.y, p.z, 1.0);
-        Eigen::Vector4d p_cam = T_lidar_to_camera_opt * p_l;
-        double z = p_cam[2];
-        if (z < 0.1 || z > max_depth) continue;
-
-        Eigen::Vector3d p_2d = P_rect * p_cam;
-        int u = static_cast<int>(p_2d[0] / p_2d[2]);
-        int v = static_cast<int>(p_2d[1] / p_2d[2]);
-        if (u >= 0 && u < camera_width && v >= 0 && v < camera_height) {
-            float& cur = z_buffer.at<float>(v, u);
-            if (static_cast<float>(z) < cur) cur = static_cast<float>(z);
+    int total = 0, best = 0;
+    for (const auto& [label, count] : votes) {
+        total += count;
+        if (count > best) {
+            best = count;
+            match.object = label;
         }
     }
-    
-    z_buffer_out = z_buffer.clone();
-
-    for (int label = 1; label < num_labels; ++label) {
-        // EXCLUDE components that have LiDAR coverage
-        if (label < static_cast<int>(label_has_lidar.size()) && label_has_lidar[label]) continue;
-
-        int area = stats.at<int>(label, cv::CC_STAT_AREA);
-        if (area < 15) continue;
-
-        // Extract bounding box dimensions
-        int left = stats.at<int>(label, cv::CC_STAT_LEFT);
-        int top = stats.at<int>(label, cv::CC_STAT_TOP);
-        int width = stats.at<int>(label, cv::CC_STAT_WIDTH);
-        int height = stats.at<int>(label, cv::CC_STAT_HEIGHT);
-
-        // Clamp boundaries to prevent out-of-bounds access
-        int start_x = std::max(0, left);
-        int start_y = std::max(0, top);
-        int end_x = std::min(left + width, mask_canvas.cols);
-        int end_y = std::min(top + height, mask_canvas.rows);
-
-        // Resolve classification class FIRST to know the expected physical height
-        int cx_m = static_cast<int>(centroids_cc.at<double>(label, 0));
-        int cy_m = static_cast<int>(centroids_cc.at<double>(label, 1));
-        uint8_t class_val = 0;
-        if (cx_m >= 0 && cx_m < mask_canvas.cols &&
-            cy_m >= 0 && cy_m < mask_canvas.rows) {
-            class_val = mask_canvas.at<uint8_t>(cy_m, cx_m);
-        }
-        if (class_val == 0) {
-            std::vector<uint8_t> vals;
-            vals.reserve(area);
-            for (int v = start_y; v < end_y; ++v) {
-                for (int u = start_x; u < end_x; ++u) {
-                    if (labels.at<int>(v, u) == label) {
-                        vals.push_back(mask_canvas.at<uint8_t>(v, u));
-                    }
-                }
-            }
-            if (!vals.empty()) {
-                std::sort(vals.begin(), vals.end());
-                class_val = vals[vals.size() / 2];
-            }
-        }
-
-        if (class_val == 0) continue;
-
-        double H_phys = (class_val == 4) ? 0.505 : 0.325;
-
-        // Extract all valid LiDAR depths within mask component
-        std::vector<float> depths;
-        depths.reserve(area);
-        for (int v = start_y; v < end_y; ++v) {
-            for (int u = start_x; u < end_x; ++u) {
-                if (labels.at<int>(v, u) != label) continue;
-                int uf = static_cast<int>(u / scale_x);
-                int vf = static_cast<int>(v / scale_y);
-                if (uf >= 0 && uf < camera_width && vf >= 0 && vf < camera_height) {
-                    float z = z_buffer.at<float>(vf, uf);
-                    if (std::isfinite(z) && z <= max_depth) {
-                        depths.push_back(z);
-                    }
-                }
-            }
-        }
-        if (depths.empty()) continue;
-
-        // Sort depths to enable 1D clustering
-        std::sort(depths.begin(), depths.end());
-
-        // Group depths into 1D clusters where adjacent points are separated by <= camera_depth_clustering_tol
-        std::vector<std::vector<float>> depth_clusters;
-        std::vector<float> current_cluster;
-        current_cluster.push_back(depths[0]);
-
-        for (size_t i = 1; i < depths.size(); ++i) {
-            if (depths[i] - depths[i - 1] > camera_depth_clustering_tol) {
-                depth_clusters.push_back(current_cluster);
-                current_cluster.clear();
-            }
-            current_cluster.push_back(depths[i]);
-        }
-        depth_clusters.push_back(current_cluster);
-
-        // Pick the closest cluster (the first one)
-        const auto& closest_cluster = depth_clusters[0];
-
-        // Compute median depth of the closest cluster
-        float estimated_depth = closest_cluster[closest_cluster.size() / 2];
-
-        if (estimated_depth >= max_depth) continue;
-
-        // Verify estimated depth against monocular expected distance
-        double fy = P_rect(1, 1);
-        double height_comp = stats.at<int>(label, cv::CC_STAT_HEIGHT) / scale_y;
-        if (height_comp <= 0.0) continue;
-        double d_expected = (H_phys * fy) / height_comp;
-        if (d_expected <= 0.0) continue;
-        double relative_error = std::abs(estimated_depth - d_expected) / d_expected;
-
-        if (relative_error > camera_depth_coherence_tol) {
-            continue; // Reject depth due to coherence mismatch
-        }
-
-        // Keep track of counts
-        out_cone_counts[class_val]++;
-        
-        // Back-project camera centroid to 3D space using estimated depth
-        if (cx_m >= 0 && cy_m >= 0 && P_rect(0, 0) > 0.0 && P_rect(1, 1) > 0.0) {
-            double u_f = cx_m / scale_x;
-            double v_f = cy_m / scale_y;
-            
-            double fx = P_rect(0, 0);
-            double cx = P_rect(0, 2);
-            double cy = P_rect(1, 2);
-            double tx = P_rect(0, 3);
-            double ty = P_rect(1, 3);
-
-            double z_c = estimated_depth;
-            double x_c = ((u_f - cx) * z_c - tx) / fx;
-            double y_c = ((v_f - cy) * z_c - ty) / fy;
-
-            Eigen::Vector4d p_cam(x_c, y_c, z_c, 1.0);
-            Eigen::Matrix4d T_cam_to_lidar = T_lidar_to_camera_opt.inverse();
-            Eigen::Vector4d p_l = T_cam_to_lidar * p_cam;
-
-            ConeDetection camera_cone;
-            camera_cone.x = static_cast<float>(p_l[0]);
-            camera_cone.y = static_cast<float>(p_l[1]);
-            camera_cone.z = static_cast<float>(p_l[2]);
-            camera_cone.class_id = class_val;
-            camera_cone.confidence = 0.8f;
-            
-            out_camera_only_cones.push_back(camera_cone);
-        }
-    }
+    match.overlap = static_cast<double>(total) / static_cast<double>(indices.size());
+    if (match.overlap < config_.min_overlap) match.object = 0;
+    else match.overlap = static_cast<double>(best) / static_cast<double>(indices.size());
+    return match;
 }
 
-bool FusionEngine::validateLidarCone(
-    const pcl::PointCloud<pcl::PointXYZI>::Ptr& pcl_cloud,
-    const std::vector<int>& indices,
-    const sensor_msgs::msg::Image::ConstSharedPtr& camera_msg,
-    const Eigen::Matrix4d& T_lidar_to_camera_opt,
-    const Eigen::Matrix<double, 3, 4>& P_rect,
-    int camera_width, int camera_height,
-    const rclcpp::Logger& logger) {
-    
-    uint8_t cls = classifyCluster(pcl_cloud, camera_msg, indices, 
-                                  T_lidar_to_camera_opt, P_rect, camera_width, camera_height, logger);
-    return (cls > 0);
+FusionResult FusionEngine::fuse(const Cloud& cone_points, const std::vector<std::vector<int>>& clusters, const Cloud& obstacles,
+                                const MaskSegmentation& mask, const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const {
+    FusionResult result;
+    std::vector<Match> matches;
+    std::vector<int> owner(mask.objects.size(), -1);  // closest cluster of each camera object
+
+    // 1. LiDAR clusters. A cluster without a camera match is kept: the camera may have missed the cone.
+    for (const auto& indices : clusters) {
+        if (indices.empty()) continue;
+        ConeDetection cone;
+        for (int i : indices) cone.position += cone_points.points[i].getVector3fMap();
+        cone.position /= static_cast<float>(indices.size());
+        Eigen::Vector2d uv;
+        cone.in_fov = camera.project(T_camera_lidar * cone.position.cast<double>(), uv);
+
+        const Match match = cone.in_fov ? matchCluster(cone_points, indices, mask, T_camera_lidar, camera) : Match{};
+        const int k = static_cast<int>(result.cones.size());
+        if (match.object > 0 && (owner[match.object] < 0 || match.depth < matches[owner[match.object]].depth)) owner[match.object] = k;
+        matches.push_back(match);
+        result.cones.push_back(cone);
+    }
+
+    // 2. One cluster per camera object
+    std::vector<bool> matched(mask.objects.size(), false);
+    for (size_t object = 1; object < mask.objects.size(); ++object) {
+        if (owner[object] < 0) continue;
+        ConeDetection& cone = result.cones[owner[object]];
+        const Match& match = matches[owner[object]];
+        cone.object = static_cast<int>(object);
+        cone.source = ConeSource::kFused;
+        cone.confidence = static_cast<float>(match.overlap);
+        cone.class_id = mask.objects[object].class_id;
+        // The LiDAR height can only promote: it is underestimated on far or occluded cones
+        if (cone.class_id == kOrange && match.height > kBigOrangeMinHeight) cone.class_id = kBigOrange;
+        matched[object] = true;
+    }
+
+    // 3. Camera objects without a cluster
+    for (ConeDetection cone : cameraOnlyCones(obstacles, matched, mask, T_camera_lidar, camera)) {
+        // The same cone may already be there as an unclassified cluster
+        ConeDetection* closest = nullptr;
+        for (auto& other : result.cones) {
+            if (!closest || horizontalDistance(other, cone) < horizontalDistance(*closest, cone)) closest = &other;
+        }
+        if (closest && horizontalDistance(*closest, cone) < config_.merge_distance) {
+            if (closest->source == ConeSource::kLidarOnly) {
+                closest->class_id = cone.class_id;
+                closest->confidence = cone.confidence;
+                closest->object = cone.object;
+                closest->source = ConeSource::kFused;
+                continue;
+            }
+            // A second detection on the same cone, not another cone of a gate
+            if (horizontalDistance(*closest, cone) < 0.25f) continue;
+        }
+        result.cones.push_back(cone);
+    }
+    return result;
+}
+
+std::vector<ConeDetection> FusionEngine::cameraOnlyCones(const Cloud& obstacles, const std::vector<bool>& matched, const MaskSegmentation& mask,
+                                                         const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const {
+    std::vector<ConeDetection> cones;
+    const double scale_x = static_cast<double>(mask.labels.cols) / camera.width;
+    const double scale_y = static_cast<double>(mask.labels.rows) / camera.height;
+
+    std::vector<std::vector<double>> depths(mask.objects.size());
+    for (const auto& point : obstacles.points) {
+        const Eigen::Vector3d p = T_camera_lidar * point.getVector3fMap().cast<double>();
+        Eigen::Vector2d uv;
+        if (!p.allFinite() || p.z() > config_.max_depth || !camera.project(p, uv)) continue;
+        const int label = mask.labels.at<int>(static_cast<int>(uv.y() * scale_y), static_cast<int>(uv.x() * scale_x));
+        if (label > 0 && !matched[label]) depths[label].push_back(p.z());
+    }
+
+    for (size_t i = 1; i < mask.objects.size(); ++i) {
+        auto& values = depths[i];
+        if (values.empty()) continue;
+        const MaskObject& object = mask.objects[i];
+        const double expected = physicalHeight(object.class_id) * camera.P(1, 1) * scale_y / object.box.height;
+
+        // Points at different depths are different surfaces: take the one that agrees with the size of the cone
+        std::sort(values.begin(), values.end());
+        double best_depth = 0.0, best_error = config_.camera_depth_coherence_tol;
+        for (size_t begin = 0, end = 1; begin < values.size(); begin = end++) {
+            while (end < values.size() && values[end] - values[end - 1] <= config_.camera_depth_clustering_tol) ++end;
+            const double depth = values[begin + (end - begin) / 2];
+            const double error = std::abs(depth - expected) / expected;
+            if (error <= best_error) {
+                best_error = error;
+                best_depth = depth;
+            }
+        }
+        if (best_depth <= 0.0) continue;
+
+        ConeDetection cone;
+        const Eigen::Vector2d uv((object.centroid.x + 0.5) / scale_x, (object.centroid.y + 0.5) / scale_y);
+        cone.position = (T_camera_lidar.inverse() * camera.backProject(uv, best_depth)).cast<float>();
+        cone.class_id = object.class_id;
+        cone.confidence = static_cast<float>(1.0 - best_error);
+        cone.source = ConeSource::kCameraOnly;
+        cone.in_fov = true;
+        cone.object = static_cast<int>(i);
+        cones.push_back(cone);
+    }
+    return cones;
 }
 
 } // namespace fs_fusion
