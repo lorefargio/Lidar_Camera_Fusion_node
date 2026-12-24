@@ -1,6 +1,7 @@
 #include "visualizer_hud.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace fs_fusion {
 
@@ -81,10 +82,10 @@ void VisualizerHUD::render(cv::Mat& image, const MaskSegmentation& mask, const F
     const double image_x = static_cast<double>(image.cols) / camera.width, image_y = static_cast<double>(image.rows) / camera.height;
     const double mask_x = static_cast<double>(image.cols) / mask.labels.cols, mask_y = static_cast<double>(image.rows) / mask.labels.rows;
 
-    const auto pixelOf = [&](const Eigen::Vector3f& p, cv::Point& pixel) {
+    const auto pixelOf = [&](const Eigen::Vector3f& p, cv::Point& pixel, double max_depth) {
         const Eigen::Vector3d in_camera = transform.T_camera_lidar * p.cast<double>();
         Eigen::Vector2d uv;
-        if (in_camera.z() > config_.max_depth || !camera.project(in_camera, uv)) return false;
+        if (in_camera.z() > max_depth || !camera.project(in_camera, uv)) return false;
         pixel = cv::Point(static_cast<int>(uv.x() * image_x), static_cast<int>(uv.y() * image_y));
         return true;
     };
@@ -92,14 +93,14 @@ void VisualizerHUD::render(cv::Mat& image, const MaskSegmentation& mask, const F
     // LiDAR points that fall on a cone
     for (const auto& point : obstacles.points) {
         cv::Point pixel;
-        if (!pixelOf(point.getVector3fMap(), pixel)) continue;
+        if (!pixelOf(point.getVector3fMap(), pixel, config_.max_depth)) continue;
         const int label = mask.labels.at<int>(static_cast<int>(pixel.y / mask_y), static_cast<int>(pixel.x / mask_x));
         if (label > 0) cv::circle(image, pixel, config_.point_size, classColor(mask.objects[label].class_id), -1);
     }
 
     for (const auto& cone : result.cones) {
         cv::Point pixel;
-        if (!cone.in_fov || !pixelOf(cone.position, pixel)) continue;
+        if (!cone.in_fov || !pixelOf(cone.position, pixel, std::max(config_.max_depth, config_.max_visual_depth) + 5.0)) continue;
         const cv::Scalar color = classColor(cone.class_id);
         cv::circle(image, pixel, 5, color, cone.source == ConeSource::kLidarOnly ? 1 : -1, cv::LINE_AA);
         cv::circle(image, pixel, 6, {255, 255, 255}, 1, cv::LINE_AA);
@@ -112,8 +113,11 @@ void VisualizerHUD::render(cv::Mat& image, const MaskSegmentation& mask, const F
             cv::rectangle(image, scaled, color, 2, cv::LINE_AA);
             corner = scaled.tl();
         }
-        const char* source = cone.source == ConeSource::kFused ? "F" : cone.source == ConeSource::kCameraOnly ? "CAM" : "L";
-        const std::string text = cv::format("%.1fm [%s]", cone.position.norm(), source);
+        static const char* const kSources[] = {"L", "F", "CAM", "VIS"};
+        const char* source = kSources[static_cast<int>(cone.source)];
+        const std::string text = cone.source == ConeSource::kCameraSize
+            ? cv::format("%.0f+-%.0fm [%s]", cone.position.norm(), std::ceil(cone.sigma_range), source)
+            : cv::format("%.1fm [%s]", cone.position.norm(), source);
         const cv::Size size = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, 0.4, 1, nullptr);
         corner.y = std::max(size.height + 6, corner.y);
         cv::rectangle(image, cv::Rect(corner.x, corner.y - size.height - 6, size.width + 4, size.height + 6), {15, 15, 15}, -1);

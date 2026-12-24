@@ -13,6 +13,8 @@ namespace {
 
 using SteadyClock = std::chrono::steady_clock;
 
+constexpr double kReliableRange = 12.0;  // (m) closer than this both sensors see a cone, if it is there
+
 double msSince(SteadyClock::time_point& start) {
     const auto now = SteadyClock::now();
     const double ms = std::chrono::duration<double, std::milli>(now - start).count();
@@ -41,12 +43,12 @@ std::vector<std::vector<int>> groupByCone(const FusionEngine::Cloud& cloud) {
 } // namespace
 
 FusionPipeline::FusionPipeline(const PipelineConfig& config, const rclcpp::Logger& logger, const rclcpp::Clock::SharedPtr& clock)
-    : config_(config), logger_(logger), clock_(clock), transforms_(clock, config), engine_(config), hud_(logger, config) {}
+    : config_(config), logger_(logger), clock_(clock), transforms_(clock, config), engine_(config), tracker_(config), hud_(logger, config) {}
 
 FusionPipeline::~FusionPipeline() {
     if (statistics_.scans() == 0) return;
-    RCLCPP_INFO(logger_, "%s\n  Motion compensation: %zu exact, %zu with late odometry, %zu without odometry",
-                statistics_.summary().c_str(), exact_, delayed_, uncompensated_);
+    RCLCPP_INFO(logger_, "%s\n  Motion compensation: %zu exact, %zu with late odometry, %zu without odometry\n  Tracker: realigned %zu times and reset %zu times for jumps of the odometry",
+                statistics_.summary().c_str(), exact_, delayed_, uncompensated_, tracker_.alignments(), tracker_.resets());
     if (!config_.profile_path.empty() && !statistics_.saveCsv(config_.profile_path)) {
         RCLCPP_ERROR(logger_, "Cannot write %s", config_.profile_path.c_str());
     }
@@ -61,6 +63,7 @@ void FusionPipeline::handleRestart(bool restarted) {
     cone_points_.clear();
     obstacles_.clear();
     transforms_.clear();
+    tracker_.reset();
     last_stamp_ns_ = 0;
 }
 
@@ -138,6 +141,13 @@ std::optional<FusionPipeline::Output> FusionPipeline::tryFuse(int64_t stamp_ns, 
     const int64_t mask_ns = stampOf(mask_msg);
     const MaskSegmentation mask = engine_.segment(semantic, wrapMask(instance_masks_.closest(mask_ns, 0)));
     out.result = engine_.fuse(cone_points, clusters, obstacles, mask, transform.T_camera_lidar, *camera);
+    if (config_.use_tracker && transform.T_world_lidar && tracker_.accepts(stamp_ns)) {
+        out.tracks = tracker_.update(out.result.cones, *transform.T_world_lidar, stamp_ns, [&](const Eigen::Vector3d& p) {
+            Eigen::Vector2d uv;
+            return p.head<2>().norm() < kReliableRange && camera->project(transform.T_camera_lidar * p, uv);
+        });
+        out.tracks_frame = transform.world_frame;
+    }
     times.fusion = msSince(clock);
 
     if (render || config_.write_video) {
@@ -158,9 +168,9 @@ std::optional<FusionPipeline::Output> FusionPipeline::tryFuse(int64_t stamp_ns, 
     }
 
     statistics_.add(out.result, times);
-    RCLCPP_INFO_THROTTLE(logger_, *clock_, 1000, "In view: %d fused, %d camera-only, %d LiDAR-only | %.2f ms (+%.2f ms rendering)",
+    RCLCPP_INFO_THROTTLE(logger_, *clock_, 1000, "In view: %d fused, %d camera-only, %d LiDAR-only, %d by size | %zu tracks | %.2f ms (+%.2f ms rendering)",
                          out.result.count(ConeSource::kFused), out.result.count(ConeSource::kCameraOnly),
-                         out.result.count(ConeSource::kLidarOnly), times.total() - times.render, times.render);
+                         out.result.count(ConeSource::kLidarOnly), out.result.count(ConeSource::kCameraSize), out.tracks.size(), times.total() - times.render, times.render);
     return out;
 }
 

@@ -26,6 +26,7 @@ struct StageTimes {
  * between 0 and 100%:
  *   fused ratio       = fused / LiDAR cones in view
  *   classified ratio  = (fused + camera-only) / all cones in view
+ * Cones placed only by their size in the image are counted apart, and are not in the ratios.
  */
 class FusionStatistics {
 public:
@@ -40,7 +41,7 @@ public:
 private:
     struct Frame {
         StageTimes times;
-        int fused, camera_only, lidar_only;
+        int fused, camera_only, lidar_only, camera_size;
     };
     static constexpr size_t kMaxFrames = 36000;
     std::deque<Frame> frames_;

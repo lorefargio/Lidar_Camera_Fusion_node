@@ -28,6 +28,7 @@ add_library(lidar_camera_fusion_component SHARED
   src/fusion_statistics.cpp
   src/transform_manager.cpp
   src/fusion_engine.cpp
+  src/cone_tracker.cpp
   src/visualizer_hud.cpp
 )
 target_include_directories(lidar_camera_fusion_component PUBLIC include)
@@ -57,12 +58,14 @@ install(TARGETS lidar_camera_fusion_component
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/plot_performance.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/plot_performance.py scripts/evaluate_distance.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_fusion test/test_fusion.cpp)
   target_link_libraries(test_fusion lidar_camera_fusion_component)
+  ament_add_gtest(test_tracker test/test_tracker.cpp)
+  target_link_libraries(test_tracker lidar_camera_fusion_component)
 endif()
 
 ament_package()

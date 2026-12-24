@@ -21,9 +21,17 @@
     min_overlap: 0.6             # fraction of the points of a cluster that must fall on a mask
     min_mask_area: 15            # (px) smaller masks are ignored
     merge_distance: 0.5          # (m) a camera-only cone this close to an unclassified cluster is the same cone
-    max_depth: 20.0              # (m) for the cones seen only by the camera
+    max_depth: 25.0              # (m) range of the LiDAR points used for the cones seen only by the camera
+    max_visual_depth: 30.0       # (m) limit of the cones without LiDAR points, placed by their size in the image; 0 = never
+    min_visual_height: 12        # (px) a smaller mask is not enough to estimate the distance
     camera_depth_clustering_tol: 0.6   # (m) gap between two surfaces
-    camera_depth_coherence_tol: 0.2    # maximum relative difference between LiDAR depth and size of the cone
+    camera_depth_coherence_tol: 0.1    # minimum tolerance between LiDAR depth and size of the cone; far cones use 4 sigma
+
+    # Tracker: /fusion/tracked_cones, in the frame of the odometry
+    use_tracker: true
+    track_confirmations: 3       # scans before a cone is published
+    track_max_missed: 3          # scans a cone is still published without being seen
+    track_memory_s: 10.0         # after this time a cone that comes back has a new identifier
 
     # Diagnostics
     write_video: false

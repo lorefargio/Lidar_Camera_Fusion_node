@@ -1,6 +1,7 @@
 #ifndef LIDAR_CAMERA_FUSION_NODE_FUSION_PIPELINE_HPP_
 #define LIDAR_CAMERA_FUSION_NODE_FUSION_PIPELINE_HPP_
 
+#include "cone_tracker.hpp"
 #include "fusion_engine.hpp"
 #include "fusion_statistics.hpp"
 #include "message_cache.hpp"
@@ -12,6 +13,8 @@
 
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace fs_fusion {
 
@@ -29,6 +32,8 @@ public:
         std_msgs::msg::Header header;         ///< of the scan
         std_msgs::msg::Header image_header;   ///< of the debug image
         cv::Mat debug_image;                  ///< empty if it was not requested or there is no image
+        std::vector<TrackedCone> tracks;
+        std::string tracks_frame;             ///< empty if the tracker is off or there is no odometry
     };
 
     FusionPipeline(const PipelineConfig& config, const rclcpp::Logger& logger, const rclcpp::Clock::SharedPtr& clock);
@@ -60,6 +65,7 @@ private:
 
     TransformManager transforms_;
     FusionEngine engine_;
+    ConeTracker tracker_;
     VisualizerHUD hud_;
     FusionStatistics statistics_;
     size_t exact_ = 0, delayed_ = 0, uncompensated_ = 0;

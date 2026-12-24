@@ -10,6 +10,8 @@ Driverless car. Bachelor thesis project. ROS 2 package `lidar_camera_fusion`.
 - Compensation of the car motion between scan and image
 - Cones missed by the LiDAR clustering recovered from the camera mask and the raw points
 - Cones without a camera match kept as unclassified
+- Far cones without LiDAR points placed by their size in the image, with their uncertainty
+- Tracker with stable identifiers, robust to the jumps of the odometry: `/fusion/tracked_cones`
 - ROS 2 component: LiDAR, camera and fusion can share a process without copying the messages
 
 The algorithm, topics, message layout and results are in [docs/fusion_pipeline.md](docs/fusion_pipeline.md).
@@ -66,4 +68,7 @@ colcon test --packages-select lidar_camera_fusion && colcon test-result --verbos
 
 ros2 launch lidar_camera_fusion fusion_only.launch.py profile_path:=profile.csv
 ros2 run lidar_camera_fusion plot_performance.py profile.csv
+
+# Distance estimated by the camera against the LiDAR, on a bag with masks and /perception/cone_points
+ros2 run lidar_camera_fusion evaluate_distance.py <bag>
 ```

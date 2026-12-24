@@ -9,6 +9,7 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace fs_fusion {
@@ -30,6 +31,8 @@ public:
         Motion motion = Motion::kNone;
         double distance = 0.0;   ///< compensated motion (m)
         double angle_deg = 0.0;
+        std::optional<Eigen::Isometry3d> T_world_lidar;   ///< pose of the LiDAR at the time of the scan
+        std::string world_frame;
     };
 
     /// Throws std::invalid_argument if the extrinsics are missing.

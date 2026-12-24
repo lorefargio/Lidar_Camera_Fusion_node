@@ -21,6 +21,7 @@ enum class ConeSource : uint8_t {
     kLidarOnly = 0,   ///< LiDAR cluster without a camera match: position known, class unknown
     kFused = 1,       ///< LiDAR cluster matched with a camera detection
     kCameraOnly = 2,  ///< camera detection placed with the LiDAR points inside its mask
+    kCameraSize = 3,  ///< camera detection without LiDAR points: distance from its size in the image
 };
 
 struct ConeDetection {
@@ -29,6 +30,8 @@ struct ConeDetection {
     float confidence = 0.0f;                             ///< of the class, 0-1; 0 when unknown
     ConeSource source = ConeSource::kLidarOnly;
     bool in_fov = false;                                 ///< inside the camera image
+    float sigma_range = 0.03f;                           ///< standard deviation along the line of sight (m)
+    float sigma_lateral = 0.03f;                         ///< standard deviation across it, on the ground (m)
     int object = 0;                                      ///< index in MaskSegmentation::objects, 0 = none
 };
 

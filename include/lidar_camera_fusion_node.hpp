@@ -27,6 +27,7 @@ private:
     void publish(const std::optional<FusionPipeline::Output>& output);
     void publishMarkers(const FusionPipeline::Output& output);
     void publishCones(const FusionPipeline::Output& output);
+    void publishTracks(const FusionPipeline::Output& output);
 
     PipelineConfig config_;
     std::unique_ptr<FusionPipeline> pipeline_;
@@ -35,7 +36,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cone_points_sub_, obstacles_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr semantic_sub_, instance_sub_, image_sub_;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cones_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cones_pub_, tracks_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr markers_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_pub_;
 };

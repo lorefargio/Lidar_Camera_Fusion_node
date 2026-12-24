@@ -158,6 +158,67 @@ TEST_F(Fusion, SameConeIsNotPublishedTwice) {
     EXPECT_EQ(result.cones[0].class_id, kBlue);
 }
 
+TEST_F(Fusion, SizeUncertaintyGrowsWithTheDistance) {
+    MaskObject object;
+    object.class_id = kYellow;
+    double last = 0.0;
+    for (int height : {65, 32, 16, 13}) {
+        object.box = cv::Rect(400, 200, height / 2, height);
+        const SizeDepth size = FusionEngine::sizeDepth(object, semantic.size(), camera);
+        EXPECT_NEAR(size.depth, 325.0 / height, 1e-6);
+        EXPECT_GT(size.sigma / size.depth, last);
+        last = size.sigma / size.depth;
+    }
+    EXPECT_NEAR(last, 0.08, 0.005);
+    // Same cone in a mask at half the resolution
+    object.box = cv::Rect(200, 100, 10, 16);
+    EXPECT_NEAR(FusionEngine::sizeDepth(object, {480, 270}, camera).depth, 325.0 / 32, 1e-6);
+}
+
+TEST_F(Fusion, FarConeWithoutPointsIsPlacedByItsSize) {
+    draw(kYellow, 1.5f, 22);
+    const auto result = fuse();
+    ASSERT_EQ(result.cones.size(), 1u);
+    EXPECT_EQ(result.cones[0].source, ConeSource::kCameraSize);
+    EXPECT_EQ(result.cones[0].class_id, kYellow);
+    EXPECT_GT(result.cones[0].sigma_range, 1.0f);
+    EXPECT_LT(result.cones[0].sigma_lateral, 0.1f);
+    EXPECT_NEAR(result.cones[0].position.y(), 22, 3 * result.cones[0].sigma_range);
+    EXPECT_EQ(result.count(ConeSource::kCameraOnly), 0);
+}
+
+TEST_F(Fusion, PartlyVisibleConesAreNotPlacedByTheirSize) {
+    draw(kYellow, 1.5f, 40);                                          // too small
+    semantic(cv::Rect(0, 200, 10, 30)) = kBlue;                       // cut by the image
+    instance(cv::Rect(0, 200, 10, 30)) = ++instances;
+    draw(kYellow, 0.02f, 18);                                         // hidden by the next one
+    draw(kYellow, 0.1f, 14);
+    const auto result = fuse();
+    ASSERT_EQ(result.cones.size(), 1u);
+    EXPECT_NEAR(result.cones[0].position.y(), 14, 2);
+}
+
+TEST_F(Fusion, SizePlacedConeJoinsTheClusterInTheSameDirection) {
+    // The cluster is beside its mask, and 1.5 m closer than the size suggests: still the same cone
+    addCluster(cone(1.5f * 18.5f / 20.0f - 0.10f, 18.5f, 0.12f));
+    obstacles.clear();
+    draw(kYellow, 1.5f, 20);
+    const auto joined = fuse();
+    ASSERT_EQ(joined.cones.size(), 1u);
+    EXPECT_EQ(joined.cones[0].source, ConeSource::kFused);
+    EXPECT_EQ(joined.cones[0].class_id, kYellow);
+    EXPECT_NEAR(joined.cones[0].position.y(), 18.5, 0.01);  // the LiDAR position is kept
+}
+
+TEST_F(Fusion, SizePlacedConeDoesNotJoinItsNeighbour) {
+    addCluster(cone(1.5f, 17));  // the previous cone of the same side of the track, missed by the camera
+    draw(kYellow, 1.5f, 20);
+    const auto result = fuse();
+    ASSERT_EQ(result.cones.size(), 2u);
+    EXPECT_EQ(result.count(ConeSource::kLidarOnly), 1);
+    EXPECT_EQ(result.count(ConeSource::kCameraSize), 1);
+}
+
 TEST_F(Fusion, HeightOnlyPromotesToBigOrange) {
     // Regression: a big orange cone seen by few rings was downgraded to a standard one.
     addCluster(cone(-1, 6, 0.2f));

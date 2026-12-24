@@ -20,12 +20,19 @@ struct PipelineConfig {
     bool fallback_static_tf{true};
     std::string camera_optical_frame{"zed_left_camera_frame_optical"};
 
-    double max_depth{20.0};
+    double max_depth{25.0};
+    double max_visual_depth{30.0};
+    int min_visual_height{12};
     double min_overlap{0.6};
     int min_mask_area{15};
     double merge_distance{0.5};
     double camera_depth_clustering_tol{0.6};
-    double camera_depth_coherence_tol{0.2};
+    double camera_depth_coherence_tol{0.1};
+
+    bool use_tracker{true};
+    int track_confirmations{3};
+    int track_max_missed{3};
+    double track_memory_s{10.0};
 
     bool write_video{false};
     std::string video_output_path{"fused_deskewed_hud.mp4"};

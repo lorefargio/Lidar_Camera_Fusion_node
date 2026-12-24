@@ -63,11 +63,17 @@ TransformManager::Result TransformManager::lookup(const std::string& camera_fram
             camera_frame, camera_time - delay, camera_frame, lidar_time - delay, world, tf2::durationFromSec(timeout_s))));
     };
 
+    const auto poseAt = [&](const rclcpp::Time& time) {
+        return Eigen::Isometry3d(tf2::transformToEigen(tf_buffer_->lookupTransform(world, camera_frame, time)));
+    };
+
     Eigen::Isometry3d T_motion = Eigen::Isometry3d::Identity();
+    std::optional<Eigen::Isometry3d> T_world_camera;
     try {
         // Without a world frame there is nothing to wait for
         const double timeout = tf_buffer_->_frameExists(world) ? config_.tf_timeout_ms * 1e-3 : 0.0;
         T_motion = motion(rclcpp::Duration::from_seconds(0.0), timeout);
+        T_world_camera = poseAt(lidar_time);
         result.motion = Motion::kExact;
     } catch (const tf2::TransformException&) {
         try {
@@ -77,6 +83,11 @@ TransformManager::Result TransformManager::lookup(const std::string& camera_fram
             const rclcpp::Duration delay = newest - rclcpp::Time(latest.header.stamp, newest.get_clock_type());
             if (delay.seconds() > 0.0 && delay.seconds() < 0.3) {
                 T_motion = motion(delay, 0.0);
+                // Pose at the time of the scan: the last one, moved ahead at constant speed
+                const rclcpp::Time last(latest.header.stamp, lidar_time.get_clock_type());
+                const Eigen::Isometry3d last_pose = poseAt(last);
+                const rclcpp::Duration ahead = lidar_time - last;
+                T_world_camera = ahead.seconds() > 0.0 ? last_pose * (poseAt(last - ahead).inverse() * last_pose) : poseAt(lidar_time);
                 result.motion = Motion::kDelayed;
             }
         } catch (const tf2::TransformException&) {
@@ -84,6 +95,8 @@ TransformManager::Result TransformManager::lookup(const std::string& camera_fram
         }
     }
     result.T_camera_lidar = T_motion * T_camera_lidar_;
+    if (T_world_camera) result.T_world_lidar = *T_world_camera * T_camera_lidar_;
+    result.world_frame = world;
     result.distance = T_motion.translation().norm();
     result.angle_deg = std::abs(Eigen::AngleAxisd(T_motion.linear()).angle()) * 180.0 / M_PI;
     return result;

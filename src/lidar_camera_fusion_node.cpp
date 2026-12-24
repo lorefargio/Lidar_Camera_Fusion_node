@@ -29,6 +29,7 @@ LidarCameraFusionNode::LidarCameraFusionNode(const rclcpp::NodeOptions& options)
         [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onCameraInfo(*msg); });
 
     cones_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/fusion/cones", rclcpp::QoS(5).reliable());
+    if (config_.use_tracker) tracks_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/fusion/tracked_cones", rclcpp::QoS(5).reliable());
     markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/fusion/markers", rclcpp::QoS(5).reliable());
     debug_pub_ = create_publisher<sensor_msgs::msg::Image>("/fusion/debug_projection", best_effort);
     RCLCPP_INFO(get_logger(), "LiDAR-camera fusion ready.");
@@ -49,11 +50,17 @@ PipelineConfig LidarCameraFusionNode::loadConfig() {
     load("fallback_static_tf", c.fallback_static_tf);
     load("camera_optical_frame", c.camera_optical_frame);
     load("max_depth", c.max_depth);
+    load("max_visual_depth", c.max_visual_depth);
+    load("min_visual_height", c.min_visual_height);
     load("min_overlap", c.min_overlap);
     load("min_mask_area", c.min_mask_area);
     load("merge_distance", c.merge_distance);
     load("camera_depth_clustering_tol", c.camera_depth_clustering_tol);
     load("camera_depth_coherence_tol", c.camera_depth_coherence_tol);
+    load("use_tracker", c.use_tracker);
+    load("track_confirmations", c.track_confirmations);
+    load("track_max_missed", c.track_max_missed);
+    load("track_memory_s", c.track_memory_s);
     load("write_video", c.write_video);
     load("video_output_path", c.video_output_path);
     load("video_fps", c.video_fps);
@@ -82,6 +89,7 @@ bool LidarCameraFusionNode::renderRequested() const {
 void LidarCameraFusionNode::publish(const std::optional<FusionPipeline::Output>& output) {
     if (!output) return;
     publishCones(*output);
+    if (tracks_pub_ && !output->tracks_frame.empty()) publishTracks(*output);
     if (markers_pub_->get_subscription_count() > 0) publishMarkers(*output);
     if (!output->debug_image.empty() && debug_pub_->get_subscription_count() > 0) {
         debug_pub_->publish(*cv_bridge::CvImage(output->image_header, "bgr8", output->debug_image).toImageMsg());
@@ -93,10 +101,12 @@ void LidarCameraFusionNode::publishCones(const FusionPipeline::Output& output) {
     msg->header = output.header;
     using Field = sensor_msgs::msg::PointField;
     sensor_msgs::PointCloud2Modifier modifier(*msg);
-    modifier.setPointCloud2Fields(6, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32, "z", 1, Field::FLOAT32,
-                                  "confidence", 1, Field::FLOAT32, "class_id", 1, Field::UINT8, "source", 1, Field::UINT8);
+    modifier.setPointCloud2Fields(8, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32, "z", 1, Field::FLOAT32,
+                                  "confidence", 1, Field::FLOAT32, "class_id", 1, Field::UINT8, "source", 1, Field::UINT8,
+                                  "sigma_range", 1, Field::FLOAT32, "sigma_lateral", 1, Field::FLOAT32);
     modifier.resize(output.result.cones.size());
-    sensor_msgs::PointCloud2Iterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z"), confidence(*msg, "confidence");
+    sensor_msgs::PointCloud2Iterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z"), confidence(*msg, "confidence"),
+        sigma_range(*msg, "sigma_range"), sigma_lateral(*msg, "sigma_lateral");
     sensor_msgs::PointCloud2Iterator<uint8_t> class_id(*msg, "class_id"), source(*msg, "source");
     for (const auto& cone : output.result.cones) {
         *x = cone.position.x();
@@ -105,9 +115,42 @@ void LidarCameraFusionNode::publishCones(const FusionPipeline::Output& output) {
         *confidence = cone.confidence;
         *class_id = cone.class_id;
         *source = static_cast<uint8_t>(cone.source);
-        ++x; ++y; ++z; ++confidence; ++class_id; ++source;
+        *sigma_range = cone.sigma_range;
+        *sigma_lateral = cone.sigma_lateral;
+        ++x; ++y; ++z; ++confidence; ++class_id; ++source; ++sigma_range; ++sigma_lateral;
     }
     cones_pub_->publish(std::move(msg));
+}
+
+void LidarCameraFusionNode::publishTracks(const FusionPipeline::Output& output) {
+    auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    msg->header.stamp = output.header.stamp;
+    msg->header.frame_id = output.tracks_frame;
+    using Field = sensor_msgs::msg::PointField;
+    sensor_msgs::PointCloud2Modifier modifier(*msg);
+    modifier.setPointCloud2Fields(10, "x", 1, Field::FLOAT32, "y", 1, Field::FLOAT32, "z", 1, Field::FLOAT32,
+                                  "confidence", 1, Field::FLOAT32, "class_id", 1, Field::UINT8, "id", 1, Field::UINT32,
+                                  "observations", 1, Field::UINT32, "cov_xx", 1, Field::FLOAT32, "cov_xy", 1, Field::FLOAT32,
+                                  "cov_yy", 1, Field::FLOAT32);
+    modifier.resize(output.tracks.size());
+    sensor_msgs::PointCloud2Iterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z"), confidence(*msg, "confidence"),
+        cov_xx(*msg, "cov_xx"), cov_xy(*msg, "cov_xy"), cov_yy(*msg, "cov_yy");
+    sensor_msgs::PointCloud2Iterator<uint32_t> id(*msg, "id"), observations(*msg, "observations");
+    sensor_msgs::PointCloud2Iterator<uint8_t> class_id(*msg, "class_id");
+    for (const auto& track : output.tracks) {
+        *x = static_cast<float>(track.position.x());
+        *y = static_cast<float>(track.position.y());
+        *z = static_cast<float>(track.position.z());
+        *confidence = track.confidence;
+        *class_id = track.class_id;
+        *id = track.id;
+        *observations = track.observations;
+        *cov_xx = static_cast<float>(track.covariance(0, 0));
+        *cov_xy = static_cast<float>(track.covariance(0, 1));
+        *cov_yy = static_cast<float>(track.covariance(1, 1));
+        ++x; ++y; ++z; ++confidence; ++class_id; ++id; ++observations; ++cov_xx; ++cov_xy; ++cov_yy;
+    }
+    tracks_pub_->publish(std::move(msg));
 }
 
 void LidarCameraFusionNode::publishMarkers(const FusionPipeline::Output& output) {
@@ -139,6 +182,7 @@ void LidarCameraFusionNode::publishMarkers(const FusionPipeline::Output& output)
             case kYellow: color(1, 1, 0); break;
             default: color(0.75f, 0.75f, 0.75f, 0.5f); break;
         }
+        if (cone.source == ConeSource::kCameraSize) marker.color.a = 0.4f;
         markers->markers.push_back(marker);
     }
     markers_pub_->publish(std::move(markers));

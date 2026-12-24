@@ -26,6 +26,12 @@ struct MaskSegmentation {
     std::vector<MaskObject> objects{1};
 };
 
+/// Distance of a cone estimated from its height in the image.
+struct SizeDepth {
+    double depth = 0.0;   ///< along the optical axis (m)
+    double sigma = 0.0;   ///< standard deviation (m)
+};
+
 struct FusionResult {
     std::vector<ConeDetection> cones;    ///< every cone, each one listed once
     int count(ConeSource source, bool only_in_fov = true) const;
@@ -58,6 +64,14 @@ public:
     FusionResult fuse(const Cloud& cone_points, const std::vector<std::vector<int>>& clusters, const Cloud& obstacles,
                       const MaskSegmentation& mask, const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const;
 
+    /**
+     * @brief Distance of a camera object from its size, without the LiDAR.
+     *
+     * The relative error was measured against the LiDAR on the April bag (scripts/evaluate_distance.py):
+     * 2% from the height of the cones, plus one pixel of the mask.
+     */
+    static SizeDepth sizeDepth(const MaskObject& object, const cv::Size& mask_size, const CameraModel& camera);
+
 private:
     struct Match {
         int object = 0;
@@ -68,6 +82,8 @@ private:
 
     Match matchCluster(const Cloud& cloud, const std::vector<int>& indices, const MaskSegmentation& mask,
                        const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const;
+    /// The whole cone is in the image: its height can be trusted.
+    bool fullyVisible(size_t object, const MaskSegmentation& mask) const;
     std::vector<ConeDetection> cameraOnlyCones(const Cloud& obstacles, const std::vector<bool>& matched, const MaskSegmentation& mask,
                                                const Eigen::Isometry3d& T_camera_lidar, const CameraModel& camera) const;
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 
 namespace fs_fusion {
@@ -34,6 +35,17 @@ int labelNear(const cv::Mat& labels, int u, int v) {
         }
     }
     return best;
+}
+
+/// Same cone as a LiDAR cluster: the direction is accurate, the distance only as much as its sigma.
+/// Returns the squared normalised distance, or infinity.
+float visualMatch(const ConeDetection& visual, const ConeDetection& cluster) {
+    const Eigen::Vector2f ray = visual.position.head<2>().normalized();
+    const Eigen::Vector2f d = (cluster.position - visual.position).head<2>();
+    const float along = d.dot(ray) / visual.sigma_range;
+    const float across = (d.x() * ray.y() - d.y() * ray.x()) / std::max(visual.sigma_lateral, 0.05f);
+    const bool same = std::abs(along) <= 3.0f && std::abs(across) <= 3.0f;
+    return same ? along * along + across * across : std::numeric_limits<float>::infinity();
 }
 
 float horizontalDistance(const ConeDetection& a, const ConeDetection& b) {
@@ -197,6 +209,22 @@ FusionResult FusionEngine::fuse(const Cloud& cone_points, const std::vector<std:
 
     // 3. Camera objects without a cluster
     for (ConeDetection cone : cameraOnlyCones(obstacles, matched, mask, T_camera_lidar, camera)) {
+        const auto classify = [&cone](ConeDetection& cluster) {
+            cluster.class_id = cone.class_id;
+            cluster.confidence = cone.confidence;
+            cluster.object = cone.object;
+            cluster.source = ConeSource::kFused;
+        };
+        if (cone.source == ConeSource::kCameraSize) {
+            ConeDetection* best = nullptr;
+            for (auto& other : result.cones) {
+                if (other.source != ConeSource::kLidarOnly || !other.in_fov || !std::isfinite(visualMatch(cone, other))) continue;
+                if (!best || visualMatch(cone, other) < visualMatch(cone, *best)) best = &other;
+            }
+            if (best) classify(*best);
+            else result.cones.push_back(cone);
+            continue;
+        }
         // The same cone may already be there as an unclassified cluster
         ConeDetection* closest = nullptr;
         for (auto& other : result.cones) {
@@ -204,10 +232,7 @@ FusionResult FusionEngine::fuse(const Cloud& cone_points, const std::vector<std:
         }
         if (closest && horizontalDistance(*closest, cone) < config_.merge_distance) {
             if (closest->source == ConeSource::kLidarOnly) {
-                closest->class_id = cone.class_id;
-                closest->confidence = cone.confidence;
-                closest->object = cone.object;
-                closest->source = ConeSource::kFused;
+                classify(*closest);
                 continue;
             }
             // A second detection on the same cone, not another cone of a gate
@@ -216,6 +241,27 @@ FusionResult FusionEngine::fuse(const Cloud& cone_points, const std::vector<std:
         result.cones.push_back(cone);
     }
     return result;
+}
+
+SizeDepth FusionEngine::sizeDepth(const MaskObject& object, const cv::Size& mask_size, const CameraModel& camera) {
+    const double scale_y = static_cast<double>(mask_size.height) / camera.height;
+    const double height = object.box.height;
+    const double depth = physicalHeight(object.class_id) * camera.P(1, 1) * scale_y / height;
+    // The height of a fallen cone also depends on how it lies
+    const double model = object.class_id == kKnockedOver ? 0.05 : 0.02;
+    return {depth, depth * std::hypot(model, 1.0 / height)};
+}
+
+bool FusionEngine::fullyVisible(size_t object, const MaskSegmentation& mask) const {
+    const cv::Rect& box = mask.objects[object].box;
+    if (box.x <= 1 || box.y <= 1 || box.br().x >= mask.labels.cols - 1 || box.br().y >= mask.labels.rows - 1) return false;
+    // A cone whose base is lower in the image is closer, and hides the ones it touches
+    const cv::Rect around(box.x - 2, box.y - 2, box.width + 4, box.height + 4);
+    for (size_t i = 1; i < mask.objects.size(); ++i) {
+        const cv::Rect& other = mask.objects[i].box;
+        if (i != object && (around & other).area() > 0 && other.br().y >= box.br().y) return false;
+    }
+    return true;
 }
 
 std::vector<ConeDetection> FusionEngine::cameraOnlyCones(const Cloud& obstacles, const std::vector<bool>& matched, const MaskSegmentation& mask,
@@ -235,30 +281,39 @@ std::vector<ConeDetection> FusionEngine::cameraOnlyCones(const Cloud& obstacles,
 
     for (size_t i = 1; i < mask.objects.size(); ++i) {
         auto& values = depths[i];
-        if (values.empty()) continue;
+        if (matched[i]) continue;
         const MaskObject& object = mask.objects[i];
-        const double expected = physicalHeight(object.class_id) * camera.P(1, 1) * scale_y / object.box.height;
+        const SizeDepth expected = sizeDepth(object, mask.labels.size(), camera);
 
         // Points at different depths are different surfaces: take the one that agrees with the size of the cone
         std::sort(values.begin(), values.end());
-        double best_depth = 0.0, best_error = config_.camera_depth_coherence_tol;
+        double best_depth = 0.0, best_error = std::max(config_.camera_depth_coherence_tol, 4.0 * expected.sigma / expected.depth);
         for (size_t begin = 0, end = 1; begin < values.size(); begin = end++) {
             while (end < values.size() && values[end] - values[end - 1] <= config_.camera_depth_clustering_tol) ++end;
             const double depth = values[begin + (end - begin) / 2];
-            const double error = std::abs(depth - expected) / expected;
+            const double error = std::abs(depth - expected.depth) / expected.depth;
             if (error <= best_error) {
                 best_error = error;
                 best_depth = depth;
             }
         }
-        if (best_depth <= 0.0) continue;
 
         ConeDetection cone;
+        if (best_depth > 0.0) {
+            cone.source = ConeSource::kCameraOnly;
+            cone.confidence = static_cast<float>(1.0 - best_error);
+            cone.sigma_range = 0.05f;
+        } else {
+            if (expected.depth > config_.max_visual_depth || object.box.height < config_.min_visual_height || !fullyVisible(i, mask)) continue;
+            best_depth = expected.depth;
+            cone.source = ConeSource::kCameraSize;
+            cone.confidence = static_cast<float>(1.0 - expected.sigma / expected.depth);
+            cone.sigma_range = static_cast<float>(expected.sigma);
+        }
+        cone.sigma_lateral = static_cast<float>(std::hypot(0.03, 1.5 * best_depth / (camera.P(0, 0) * scale_x)));  // 1.5 pixels
         const Eigen::Vector2d uv((object.centroid.x + 0.5) / scale_x, (object.centroid.y + 0.5) / scale_y);
         cone.position = (T_camera_lidar.inverse() * camera.backProject(uv, best_depth)).cast<float>();
         cone.class_id = object.class_id;
-        cone.confidence = static_cast<float>(1.0 - best_error);
-        cone.source = ConeSource::kCameraOnly;
         cone.in_fov = true;
         cone.object = static_cast<int>(i);
         cones.push_back(cone);
