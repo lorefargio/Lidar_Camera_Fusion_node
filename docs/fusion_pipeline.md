@@ -103,7 +103,7 @@ $$
 \frac{\sigma}{d} = \sqrt{0.02^2 + \left(\frac{1}{h}\right)^2}
 $$
 
-with $`h`$ in pixels of the mask (0.05 instead of 0.02 for a fallen cone). `scripts/evaluate_distance.py` compares it with
+with $`h`$ in pixels of the mask (0.05 instead of 0.02 for a fallen cone). The confidence of these cones is $`1 - \sigma/d`$. `scripts/evaluate_distance.py` compares it with
 the LiDAR. On the April bag, 2985 cones seen by both sensors:
 
 | Distance | Median error | P90 | Relative (median / P90) | Within 2 sigma |
@@ -126,8 +126,8 @@ It matters little, because a cone that close has LiDAR points. Beyond 26 m nothi
 * **Uncertainty.** An ellipse aligned with the line of sight, so a distance estimated from the size does not move a cone
   measured by the LiDAR. The error of the size is the same scan after scan: the filter never trusts the mean of many
   scans more than 0.7 times the sigma of one.
-* **Association.** Closest pairs first (Mahalanobis distance), one cone for each track, at most 0.7 m away, 2 m along
-  the line of sight for the distances estimated from the size.
+* **Association.** Closest pairs first (Mahalanobis distance), one cone for each track, at most 0.5 m away across
+  the line of sight and 0.7 m along it (2 m for the distances estimated from the size).
 * **Jumps of the odometry.** On the April bag the ZED odometry jumps by 0.25-0.65 m between some scans, and all the
   cones with it. When at least 4 cones, and half of them, show the same displacement, the tracks are moved together.
   A jump of more than 40 m/s, or 0.5 rad per scan, starts the tracker again. Identifiers are never reused.
@@ -149,9 +149,9 @@ Cones placed by their size are counted apart and are not in the ratios. Both con
 false positives of the LiDAR, so 100% is not expected: without labelled cones these are measures of agreement
 between the sensors, not of precision or recall. The latency is reported without the HUD.
 
-### Results on `20260415_Acceleration_Fusion` (417 scans)
+### Results on the acceleration bag of 15 April 2026 (417 scans)
 
-| | TensorRT masks recorded on the car | Masks of `best_yolo26.pt`, with instances |
+| | TensorRT masks in `20260415_Acceleration_Fusion_With_Perception` | Masks of `best_yolo26.pt`, with instances |
 | :--- | :---: | :---: |
 | Fused / LiDAR cones in view, mean (median) | 67.2% (72.7%) | 80.1% (84.6%) |
 | Classified / cones in view, mean (median) | 69.8% (75.0%) | 82.1% (86.7%) |
@@ -159,6 +159,8 @@ between the sensors, not of precision or recall. The latency is reported without
 | Cones placed by their size, per scan | 0.47 | 0.55 |
 | Mean latency (P99) | 3.7 ms (5.7) | 1.6 ms (3.2) |
 
+The TensorRT masks were recorded while replaying the bag on 6 July 2026, with the camera node of that time; the masks of
+the second column were computed on the images of `20260415_Acceleration_Fusion_Synced`.
 The first column is slower because without the instance mask the connected components are computed.
 
 The tracker, on the cones between 2 and 18 m in front of the car, against a map built offline from the LiDAR cones:
